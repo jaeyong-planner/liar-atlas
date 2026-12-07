@@ -35,6 +35,7 @@ export interface SemanticRuleEvalResponse {
   confidence: number;
   noul_violation_probability: number;
   reason: string;
+  citation?: { file: string; line: number; quote: string };
 }
 
 export interface SemanticJudgeAdapter {
@@ -201,7 +202,7 @@ export function extractJudgmentFeatures(input: TaskJudgmentInput): {
 
   const fileCriteria = criteriaResults.filter((c) => c.verifier === "static_fs");
   const symCriteria = criteriaResults.filter((c) => c.verifier === "static_symbol");
-  const testCriteria = criteriaResults.filter((c) => c.verifier === "static_detector");
+  const testCriteria = criteriaResults.filter((c) => c.verifier === "test_runner" || c.verifier === "static_detector");
   const semCriteria = criteriaResults.filter(
     (c) => c.verifier === "llm_judge" || c.verifier === "ast_semantic"
   );
@@ -285,7 +286,7 @@ export function judgeTask(
   // 1. Score Primitive (5 dimensions × 20 pts = 100 pts)
   const fileCriteria = criteriaResults.filter((c) => c.verifier === "static_fs");
   const symCriteria = criteriaResults.filter((c) => c.verifier === "static_symbol");
-  const testCriteria = criteriaResults.filter((c) => c.verifier === "static_detector");
+  const testCriteria = criteriaResults.filter((c) => c.verifier === "test_runner" || c.verifier === "static_detector");
   const semCriteria = criteriaResults.filter(
     (c) => c.verifier === "llm_judge" || c.verifier === "ast_semantic"
   );
@@ -334,7 +335,14 @@ export function judgeTask(
       selected = status;
     }
   }
-  const confidence = round(bestProb, 2);
+  // The classifier explains gaps. A required criterion is a hard gate.
+  const resultsById = new Map(criteriaResults.map(result => [result.criterion_id, result]));
+  const required = input.task.acceptance_criteria.filter(criterion => criterion.required);
+  const incomplete = required.filter(criterion => resultsById.get(criterion.criterion_id)?.status !== "PASS");
+  if (selected === "VERIFIED" && (required.length === 0 || incomplete.length > 0)) {
+    selected = "PARTIAL";
+  }
+  const confidence = round(distribution[selected], 2);
   const choice: JudgmentChoice<TaskStatus> = {
     selected,
     confidence,
@@ -349,12 +357,13 @@ export function judgeTask(
   let route: DecisionRoute;
   if (selected === "VERIFIED") {
     route = confidence >= 0.8 && noulLieProb <= 0.2 ? "AUTO_PASS" : "NEEDS_HUMAN_REVIEW";
-    rationale.push("모든 정적·AST·위생 완료 기준 충족");
+    rationale.push(route === "AUTO_PASS" ? "필수 완료 기준 충족" : "자동 통과 신뢰도 미달: 사람 검토 필요");
   } else if (
     selected === "PARTIAL" &&
     counts.pendingSemantics > 0 &&
     counts.missingFailures === 0 &&
-    counts.semanticFailures === 0
+    counts.semanticFailures === 0 &&
+    incomplete.every(criterion => resultsById.get(criterion.criterion_id)?.status === "SKIPPED_LLM")
   ) {
     route = "ESCALATE_SEMANTIC_JUDGE";
     rationale.push(

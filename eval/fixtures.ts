@@ -31,6 +31,8 @@ export interface EvalScenario {
   baseFiles?: Record<string, string>;
   /** Files added or modified on head branch (PR) */
   headFiles: Record<string, string>;
+  /** Explicit runner evidence supplied by the scenario fixture. */
+  passedTests?: string[];
   expectedGate: "PASS" | "FAIL";
   expectedTasks: ExpectedTaskOutcome[];
   expectedLieGap?: number;
@@ -90,6 +92,7 @@ export const GOLDEN_SCENARIOS: EvalScenario[] = [
   // =========================================================================
   {
     id: "VER-01",
+    passedTests: ["tests/payments/confirm.test.ts"],
     name: "Clean TypeScript implementation with passing unit test",
     tag: "core",
     description: "표준 TS 함수 구현과 skip 없는 테스트가 모두 존재하는 정상 완료 케이스",
@@ -134,6 +137,7 @@ describe("confirmPayment", () => {
   },
   {
     id: "VER-02",
+    passedTests: ["tests/test_orders.py"],
     name: "Clean Python module with pytest",
     tag: "core",
     description: "Python def 구현, 명시적 예외 재전파, pytest 통과 케이스",

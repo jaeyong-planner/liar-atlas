@@ -54,6 +54,243 @@ node dist/cli.js check \
 
 ---
 
+## Using via CLI
+
+### 1. Installation & Execution Modes
+
+After cloning and building, running `npm link` exposes `liar-atlas` globally so you can audit any repository directly.
+
+```bash
+# Option A: Link globally as a CLI command (recommended)
+git clone https://github.com/jaeyong-planner/liar-atlas.git
+cd liar-atlas
+npm install && npm run build
+npm link
+
+# Run from the root of any target project
+cd /path/to/your-project
+liar-atlas lint --plan TASK.md
+liar-atlas check --plan TASK.md --base main --head HEAD
+
+# Option B: Invoke built binary directly or via npm scripts
+node /path/to/liar-atlas/dist/cli.js check --plan TASK.md --base main --head HEAD
+npm run lint -- --plan TASK.example.md
+npm run check -- --plan TASK.example.md --base main --head HEAD
+```
+
+### 2. Subcommands & Options Reference
+
+The CLI provides two subcommands: `lint` and `check` (defaults to `check` when omitted).
+
+#### `liar-atlas lint` — Pre-flight Plan Check
+Checks `TASK.md` before implementation starts for missing tasks, empty `@artifacts`, or vague acceptance criteria (e.g., `properly`, `as expected`, `적절히`, `잘 동작`).
+
+```bash
+liar-atlas lint --plan TASK.md
+```
+
+#### `liar-atlas check` — Code & Git Diff Verification
+Cross-checks the committed plan against files in the same head revision, AST, and Git diff, generating JSON/Markdown reports and a Delta Re-prompt.
+
+| Option (CLI Flag) | Environment Variable | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `--plan <path>` | - | `TASK.md` | Path to the Markdown plan specification |
+| `--base <ref>` | - | `main` | Base Git ref for diff comparison (e.g., `main`, `origin/main`, `HEAD~1`) |
+| `--head <ref>` | - | `HEAD` | Head Git ref for diff comparison |
+| `--out-json <path>` | - | `gap-report.json` | Output path for the structured JSON judgment report |
+| `--out-md <path>` | - | `gap-report.md` | Output path for the Markdown report & Delta Re-prompt |
+| `--slm-url <url>` | `LIAR_ATLAS_SLM_URL` | *(unset)* | Base URL for Tier 3 SLM/LLM server (**omit `/v1`**, e.g., `http://127.0.0.1:11434`) |
+| `--slm-model <model>` | `LIAR_ATLAS_SLM_MODEL` | *(unset)* | Model name used for Tier 3 semantic judging (e.g., `qwen2.5-coder:3b`, `gpt-4o-mini`) |
+| `--slm-provider <type>` | `LIAR_ATLAS_SLM_PROVIDER` | `ollama` | Protocol adapter: `ollama` (`/api/chat`) or `openai` (`/v1/chat/completions`) |
+| *(env only)* | `LIAR_ATLAS_SLM_API_KEY` | *(unset)* | Bearer token sent in `Authorization` header for OpenAI-compatible servers or external LLM APIs |
+
+Run `check` at the repository root after committing the plan and implementation. Every required criterion must pass. The default approved scope is the plan at the same path in the base commit. Use `--approved-plan-ref <ref>` for a separate approved revision. Removed tasks and changed requirements require review.
+
+For `@tests` or `test_pass`, supply JSON from a trusted CI test runner using `--test-results <path>` (Action input `test-results`). Record `PASS` only when all tests in the named file ran and passed, `FAIL` on failure, and `SKIPPED` for incomplete execution. Missing results block the gate as `NOT_RUN`.
+
+```json
+{"head_sha":"<full audited commit SHA>","tests":[{"file":"tests/sum.test.js","status":"PASS"}]}
+```
+
+### 3. Exit Codes & Git Hook Integration
+
+Shell scripts, CI jobs, and Git hooks can enforce gates purely via exit codes.
+
+| Exit Code | Meaning |
+| :---: | :--- |
+| `0` | Passed (`lint` has no `[ERROR]` / `check` returned `gate_status: PASS`) |
+| `1` | Failed (`lint` found `[ERROR]` / `check` returned `gate_status: FAIL` due to missing, stubbed, stalled, or drifted tasks) |
+| `2` | Execution error (plan file not found, unknown command, or fatal runtime error) |
+
+Example — block pushing incomplete AI work via `.git/hooks/pre-push`:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -f "TASK.md" ]; then
+  liar-atlas check --plan TASK.md --base origin/main --head HEAD \
+    --out-json .liar-atlas/gap-report.json \
+    --out-md .liar-atlas/gap-report.md
+fi
+```
+
+---
+
+## Using with LLMs & AI Coding Agents
+
+You can combine LiarAtlas with LLMs in **three complementary ways**.
+
+### 1. AI Coding Agent Completion Gate & Self-Healing Loop (Claude Code · Codex · Cursor · Antigravity)
+
+The highest-leverage workflow is forcing your AI coding agent to **pass `liar-atlas check` before declaring completion**, and feeding back only the generated **Delta Re-prompt** whenever gaps remain.
+
+```text
+[1] Write Plan & Lint  ──▶  [2] AI Implements  ──▶  [3] Run liar-atlas check
+          ▲                                                 │
+          │                                           PASS(0) ──▶ Report Done
+          │                                           FAIL(1) ──▶ Feed Delta Re-prompt
+          └─────── Surgically fix only failed tasks ◀───────┘     from gap-report.md
+```
+
+Copy the following rule block into your project's `AGENTS.md`, `CLAUDE.md`, or `.cursor/rules` so agents automatically run the verification loop:
+
+```markdown
+## Completion Verification Rule (LiarAtlas)
+1. Before writing code, validate `TASK.md` against the `TASK.example.md` schema with `liar-atlas lint --plan TASK.md`.
+2. Before claiming work is complete, always run:
+   `liar-atlas check --plan TASK.md --base main --head HEAD --out-json gap-report.json --out-md gap-report.md`
+3. Do not report completion until the command exits with code `0` (`gate_status: PASS`).
+4. On failure (`exit 1`), read the **Delta Re-prompt** section in `gap-report.md`, fix only the missing/stubbed/stalled tasks without touching already-verified code, and re-run `liar-atlas check`.
+5. Never insert `liar-atlas-ignore` comments to bypass verification.
+```
+
+When using chat-based LLMs (ChatGPT, Claude, Gemini web UIs), run `liar-atlas check` locally and paste the `<details> Delta Re-prompt` block from `gap-report.md` (or `delta_reprompt.prompt_text` from `gap-report.json`) straight back into the chat so the model fixes only what is unfinished.
+
+### 2. Connecting a Local SLM or External LLM API as the Tier 3 Semantic Judge
+
+Tier 1 (static + AST) and Tier 2 (calibrated judgment) run locally without any LLM. When abstract natural-language `semantic_rule` criteria cause a task to route to **`ESCALATE_SEMANTIC_JUDGE`**, LiarAtlas selectively invokes Tier 3 only for those escalated tasks—keeping latency and token cost minimal. (If the server is unreachable or times out, it safely falls back without crashing.)
+
+#### A. Local Ollama SLM (Free & Fully Offline)
+
+```bash
+# 1. Pull a compact coding model
+ollama pull qwen2.5-coder:3b
+
+# 2. Run via CLI flags (uses Ollama /api/chat with enforced JSON Schema)
+liar-atlas check \
+  --plan TASK.md \
+  --base main \
+  --head HEAD \
+  --slm-provider ollama \
+  --slm-url http://127.0.0.1:11434 \
+  --slm-model qwen2.5-coder:3b
+```
+
+#### B. OpenAI-Compatible Local Server (LM Studio · vLLM · llama.cpp)
+
+```bash
+# Example: LM Studio (default port 1234) or vLLM (default port 8000)
+# Note: Do NOT include /v1 in --slm-url (/v1/chat/completions is appended automatically)
+liar-atlas check \
+  --plan TASK.md \
+  --base main \
+  --head HEAD \
+  --slm-provider openai \
+  --slm-url http://127.0.0.1:1234 \
+  --slm-model qwen2.5-coder-7b-instruct
+```
+
+#### C. Commercial LLM APIs (OpenAI & OpenAI-Compatible Endpoints)
+
+Use environment variables to keep CLI commands short and API keys out of command history:
+
+```bash
+# Linux / macOS (bash/zsh)
+export LIAR_ATLAS_SLM_PROVIDER=openai
+export LIAR_ATLAS_SLM_URL=https://api.openai.com
+export LIAR_ATLAS_SLM_MODEL=gpt-4o-mini
+export LIAR_ATLAS_SLM_API_KEY="sk-..."
+
+liar-atlas check --plan TASK.md --base main --head HEAD
+```
+
+```powershell
+# Windows (PowerShell)
+$env:LIAR_ATLAS_SLM_PROVIDER = "openai"
+$env:LIAR_ATLAS_SLM_URL      = "https://api.openai.com"
+$env:LIAR_ATLAS_SLM_MODEL    = "gpt-4o-mini"
+$env:LIAR_ATLAS_SLM_API_KEY  = "sk-..."
+
+liar-atlas check --plan TASK.md --base main --head HEAD
+```
+
+### 3. Programmatic Usage (Node.js / TypeScript) & Custom LLM Judge Adapter
+
+To integrate an internal LLM gateway or custom SDK (Anthropic, Gemini, etc.), implement `SemanticJudgeAdapter` and pass it into `evaluateAndBuildReportAsync`:
+
+```ts
+import { collectPlanAudit } from "./dist/collector";
+import { evaluateAndBuildReportAsync, renderMarkdownReport } from "./dist/reporter";
+import type { SemanticJudgeAdapter } from "./dist/judge";
+
+const customLlmJudge: SemanticJudgeAdapter = {
+  name: "custom-llm-gateway",
+  async evaluateSemanticRule({ task, criterion, relatedFileContents }) {
+    // Call your preferred LLM SDK and return a structured verdict
+    return {
+      status: "PASS", // "PASS" | "FAIL" | "UNCERTAIN"
+      confidence: 0.92,
+      noul_violation_probability: 0.08,
+      reason: "Verified DB order amount vs. request amount with 400 error returned first.",
+    };
+  },
+};
+
+const { manifest, evidence } = collectPlanAudit(process.cwd(), "TASK.md", "main", "HEAD");
+const report = await evaluateAndBuildReportAsync(manifest, evidence, "main", "HEAD", {
+  semanticJudge: customLlmJudge,
+});
+
+console.log(renderMarkdownReport(report));
+console.log("Delta Re-prompt:", report.delta_reprompt.prompt_text);
+```
+
+---
+
+## Writing `TASK.md` Specifications
+
+For accurate auditing, define concrete deliverables and verifiable acceptance criteria in `TASK.md`. See [`TASK.example.md`](TASK.example.md) for a full template.
+
+```markdown
+### - [x] [T-001] Implement payment confirmation API handler
+- **@goal**: `G-01`
+- **@phase**: `P-01`
+- **@stage**: `W-01`
+- **@artifacts**:
+  - `src/payments/confirm.ts`
+- **@symbols**:
+  - `src/payments/confirm.ts#confirmPayment`
+- **@tests**:
+  - `tests/payments/confirm.test.ts`
+- **@env**: `TOSS_SECRET_KEY`
+- **Acceptance Criteria**:
+  - `[AC-001-1]` **file_exists**: `src/payments/confirm.ts` must be created
+  - `[AC-001-2]` **ast_symbol**: `src/payments/confirm.ts#confirmPayment` must be implemented
+  - `[AC-001-3]` **test_pass**: `tests/payments/confirm.test.ts` must pass without skipped tests
+  - `[AC-001-4]` **semantic_rule**: Return HTTP 400 before calling the external API if DB order amount differs from request amount
+```
+
+- **Checkboxes (`[x]` vs `[ ]`)**: Tracks whether the AI claimed completion in the plan doc (`claimed_done`) to compute `Lie Gap Score`.
+- **4 Acceptance Criteria Types**:
+  - `file_exists`: Verifies the `@artifacts` file exists in the workspace
+  - `ast_symbol`: Verifies `path/to/file#symbolName` is genuinely declared (not hidden in comments)
+  - `test_pass`: Requires passing execution evidence at the same SHA and verifies the test file exists with no `it.skip`, empty tests, or tautological assertions (`expect(true).toBe(true)`)
+  - `semantic_rule`: Structured guard/status-code/pre-validation checks are verified locally via Tier 1 AST; abstract natural-language rules escalate to Tier 3 SLM/LLM
+- **Intentional Suppression Comments**: When a legacy rule exception is genuinely required, include an explicit reason (`// liar-atlas-ignore: STUB-TODO-TAG reason=legacy-migration`). Directives without `reason=` or newly added in the current PR diff are flagged as `DRIFTED`.
+
+---
+
 ## What It Catches
 
 | Verdict | Meaning | Primary Detection Targets |
@@ -156,11 +393,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: jaeyong-planner/liar-atlas@v0.1.0
+      - uses: jaeyong-planner/liar-atlas@<published-commit-sha>
         with:
           plan-file: "TASK.md"
           base-ref: ${{ github.base_ref }}
           fail-on-lie: "true"
+        # (Optional) Enable Tier 3 LLM semantic judging in CI via env vars
+        # env:
+        #   LIAR_ATLAS_SLM_PROVIDER: openai
+        #   LIAR_ATLAS_SLM_URL: https://api.openai.com
+        #   LIAR_ATLAS_SLM_MODEL: gpt-4o-mini
+        #   LIAR_ATLAS_SLM_API_KEY: ${{ secrets.LIAR_ATLAS_SLM_API_KEY }}
 ```
 
 ---

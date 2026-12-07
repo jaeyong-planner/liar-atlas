@@ -8,6 +8,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "test": "npm run eval:build && node --test dist-eval/eval/gate.test.js && node dist-eval/eval/accuracy.js --strict",
     "check": "node dist/cli.js check",
     "lint": "node dist/cli.js lint",
     "eval:build": "tsc -p tsconfig.eval.json",

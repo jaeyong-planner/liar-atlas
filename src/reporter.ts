@@ -11,7 +11,7 @@ import {
   SemanticJudgeAdapter,
   SemanticRuleEvalResponse,
 } from "./judge";
-import { normalizeRepoPath } from "./parser";
+import { normalizeRepoPath, assertValidPlan } from "./parser";
 import {
   CriterionResult,
   DecisionRoute,
@@ -46,12 +46,13 @@ function applySemanticEvalResult(
   adapterName: string,
   semRes: SemanticRuleEvalResponse
 ): CriterionResult {
-  if (semRes.status === "PASS") {
+  if (semRes.status === "PASS" && semRes.confidence >= 0.8 && semRes.noul_violation_probability <= 0.2) {
     return {
       criterion_id: criterionId,
       status: "PASS",
       verifier: "llm_judge",
       evidence: {
+        file: semRes.citation?.file, line: semRes.citation?.line,
         reason: `[${adapterName}] ${semRes.reason} (conf=${semRes.confidence}, noul=${semRes.noul_violation_probability})`,
       },
     };
@@ -82,7 +83,8 @@ function buildFinalReport(
   manifest: PlanManifest,
   taskVerdicts: TaskVerdict[],
   baseRef: string,
-  headRef: string
+  headRef: string,
+  evidence: EvidenceRecord
 ): GapReport {
   const breakdown: Record<TaskStatus, number> = {
     VERIFIED: 0,
@@ -107,6 +109,7 @@ function buildFinalReport(
   }
 
   const total = manifest.tasks.length;
+  if (total === 0) throw new Error("Plan has no verifiable tasks.");
   const verified = breakdown.VERIFIED;
   const claimedDoneCount = manifest.tasks.filter((t) => t.declared_done_in_doc).length;
   const actualRate = total > 0 ? Number((verified / total).toFixed(2)) : 1;
@@ -136,16 +139,19 @@ function buildFinalReport(
       : 0;
 
   const failedVerdicts = taskVerdicts.filter((v) => v.actual_status !== "VERIFIED");
+  const planChanges = evidence.plan_changes ?? [];
   const repromptLines = failedVerdicts.map(
     (v, idx) =>
       `${idx + 1}. [${v.task_id}] (${v.actual_status} | route=${v.judgment?.route ?? "AUTO_BLOCK"}) ${v.missing_summary}`
   );
 
   return {
-    report_version: "1.2.0",
+    report_version: "1.3.0",
     generated_at: new Date().toISOString(),
     plan_hash: manifest.plan_hash,
-    git_context: { base_ref: baseRef, head_ref: headRef },
+    git_context: { base_ref: baseRef, head_ref: headRef, base_sha: evidence.base_sha, head_sha: evidence.head_sha },
+    plan_changes: planChanges,
+    approved_plan: evidence.approved_plan,
     summary: {
       total_tasks: total,
       verified_tasks: verified,
@@ -153,7 +159,7 @@ function buildFinalReport(
       actual_completion_rate: actualRate,
       claimed_completion_rate: claimedRate,
       lie_gap_score: lieGap,
-      gate_status: failedVerdicts.length === 0 ? "PASS" : "FAIL",
+      gate_status: failedVerdicts.length === 0 && planChanges.length === 0 ? "PASS" : "FAIL",
       breakdown,
       routing_summary: routingSummary,
       avg_confidence: avgConfidence,
@@ -163,7 +169,7 @@ function buildFinalReport(
     task_verdicts: taskVerdicts,
     delta_reprompt: {
       target_task_ids: failedVerdicts.map((v) => v.task_id),
-      prompt_text:
+      prompt_text: planChanges.length ? [...planChanges, ...repromptLines].join("\n") :
         failedVerdicts.length === 0
           ? "모든 태스크가 검증을 통과했습니다."
           : `이전 작업에서 아래 ${failedVerdicts.length}개 태스크가 누락·스텁·멈춤·미검증 상태로 판정되었습니다. 전체를 다시 작성하지 말고 해당 항목만 수정하세요:\n${repromptLines.join("\n")}`,
@@ -202,12 +208,14 @@ function buildTaskVerdict(
     task_id: task.task_id,
     title: task.title,
     claimed_done: task.declared_done_in_doc,
-    actual_status: judgment.choice.selected,
+    actual_status: judgment.choice.selected === "VERIFIED" && judgment.route !== "AUTO_PASS"
+      ? "PARTIAL" : judgment.choice.selected,
     confidence: judgment.choice.confidence,
     judgment,
     criteria_results: criteriaResults,
     findings: taskFindings,
-    missing_summary: issues.length > 0 ? issues.join(" | ") : "모든 완료 기준 충족",
+    missing_summary: issues.length > 0 ? issues.join(" | ") :
+      judgment.route === "AUTO_PASS" ? "모든 완료 기준 충족" : judgment.rationale.join(" | "),
   };
 }
 
@@ -226,6 +234,8 @@ function runStaticAndAstPass(
   model: JudgmentCalibrationModel,
   syncSemanticJudge?: SemanticJudgeAdapter
 ): InternalTaskEvalContext[] {
+  assertValidPlan(manifest);
+  const changed = new Set(evidence.changed_files);
   // Per-report scan caches prevent redundant regex/AST rescans on shared files
   const regexCache = new Map<string, StaticFinding[]>();
   const astCache = new Map<string, StaticFinding[]>();
@@ -239,7 +249,7 @@ function runStaticAndAstPass(
     let regexFindings = regexCache.get(regexKey);
     if (!regexFindings) {
       regexFindings = scanFileFindings(file, content, {
-        addedLines: evidence.added_lines_by_file?.get(file),
+        addedLines: evidence.added_lines_by_file?.get(file) ?? (changed.has(file) ? undefined : new Set()),
         expectedEnvVars,
       });
       regexCache.set(regexKey, regexFindings);
@@ -272,7 +282,7 @@ function runStaticAndAstPass(
       }
     }
 
-    const relatedContents: Record<string, string> = {};
+    const relatedContents: Record<string, string> = Object.create(null);
     for (const file of relatedFiles) {
       const content = evidence.file_contents.get(file);
       if (content !== undefined) relatedContents[file] = content;
@@ -325,7 +335,8 @@ function runStaticAndAstPass(
         const testTautological = targetFindings.some(
           (f) => f.rule_id === "STUB-TAUTOLOGICAL-TEST"
         );
-        const ok = Boolean(testContent) && !testSkipped && !testTautological;
+        const outcome = evidence.test_results?.get(target);
+        const ok = Boolean(testContent) && !testSkipped && !testTautological && outcome === "PASS";
         criteriaResults.push({
           criterion_id: ac.criterion_id,
           status: ok ? "PASS" : "FAIL",
@@ -336,8 +347,9 @@ function runStaticAndAstPass(
             : testTautological
             ? "STUB_PLACEHOLDER"
             : undefined,
-          verifier: "static_detector",
+          verifier: outcome ? "test_runner" : "static_detector",
           evidence: {
+            test_status: outcome ?? "NOT_RUN",
             file: target,
             reason: !testContent
               ? `테스트 파일 부재: ${target}`
@@ -345,12 +357,12 @@ function runStaticAndAstPass(
               ? "테스트 파일 내 skip/todo 패턴 탐지"
               : testTautological
               ? "실제 검증 없는 빈 테스트 또는 항진 assertion 탐지"
-              : "테스트 파일 존재 및 위장 패턴 없음 확인",
+              : `Test execution (${target}): ${outcome ?? "NOT_RUN"}`,
           },
         });
       } else {
         // Tier 1: Try deterministic local AST semantic verification first (0ms, zero external API)
-        const localSem = evaluateSemanticRuleLocally(ac, relatedContents);
+        const localSem = evaluateSemanticRuleLocally(ac, relatedContents, task.expected_symbols);
         if (localSem.verdict === "PASS") {
           criteriaResults.push({
             criterion_id: ac.criterion_id,
@@ -443,7 +455,8 @@ export function evaluateAndBuildReport(
     manifest,
     contexts.map((c) => c.verdict),
     baseRef,
-    headRef
+    headRef,
+    evidence
   );
 }
 
@@ -503,7 +516,8 @@ export async function evaluateAndBuildReportAsync(
     manifest,
     contexts.map((c) => c.verdict),
     baseRef,
-    headRef
+    headRef,
+    evidence
   );
 }
 
@@ -538,13 +552,17 @@ export function renderMarkdownReport(report: GapReport): string {
     }
   }
 
-  if (summary.failed_tasks === 0) {
+  if (report.plan_changes?.length) {
+    lines.push("", "### Approved plan changes requiring review", ...report.plan_changes.map(change => `- ${change}`));
+  }
+
+  if (summary.gate_status === "PASS") {
     lines.push(
       "| - | `VERIFIED` | `AUTO_PASS` | 100/100 | - | 모든 계획 태스크가 검증을 통과했습니다. |"
     );
   }
 
-  if (delta_reprompt.target_task_ids.length > 0) {
+  if (summary.gate_status === "FAIL") {
     lines.push(
       "",
       "<details>",

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import * as fs from "fs";
 import * as path from "path";
-import { collectEvidence } from "./collector";
+import { collectPlanAudit } from "./collector";
 import { LocalSlmJudgeAdapter, LocalSlmProvider } from "./local-slm-judge";
 import { lintPlanManifest, parsePlanMarkdown } from "./parser";
 import {
@@ -12,8 +12,10 @@ import {
 
 function getArg(args: string[], flag: string, defaultVal?: string): string | undefined {
   const idx = args.indexOf(flag);
-  if (idx !== -1 && idx + 1 < args.length) return args[idx + 1];
-  return defaultVal;
+  if (idx === -1) return defaultVal;
+  const value = args[idx + 1];
+  if (!value || value.startsWith("--")) throw new Error(`Missing value for ${flag}`);
+  return value;
 }
 
 async function main() {
@@ -23,14 +25,8 @@ async function main() {
   const planFile = getArg(args, "--plan", "TASK.md")!;
   const absPlan = path.resolve(process.cwd(), planFile);
 
-  if (!fs.existsSync(absPlan)) {
-    console.error(`[liar-atlas] Plan file not found: ${absPlan}`);
-    process.exit(2);
-  }
-
-  const manifest = parsePlanMarkdown(absPlan);
-
   if (command === "lint") {
+    const manifest = parsePlanMarkdown(absPlan);
     const warnings = lintPlanManifest(manifest);
     if (warnings.length === 0) {
       console.log(`[liar-atlas] Plan lint passed (${manifest.tasks.length} tasks).`);
@@ -52,7 +48,10 @@ async function main() {
     const slmProvider = (getArg(args, "--slm-provider", process.env.LIAR_ATLAS_SLM_PROVIDER) ??
       "ollama") as LocalSlmProvider;
 
-    const evidence = collectEvidence(process.cwd(), manifest, baseRef, headRef);
+    const { manifest, evidence } = collectPlanAudit(process.cwd(), planFile, baseRef, headRef, {
+      approvedPlanRef: getArg(args, "--approved-plan-ref"),
+      testResultsFile: getArg(args, "--test-results"),
+    });
     const report =
       slmUrl && slmModel
         ? await evaluateAndBuildReportAsync(manifest, evidence, baseRef, headRef, {

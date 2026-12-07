@@ -67,6 +67,7 @@ export interface PlanManifest {
   manifest_version: string;
   generated_at: string;
   source_file: string;
+  diagnostics?: string[];
   plan_hash: string;
   goals: GoalItem[];
   roadmap: RoadmapPhase[];
@@ -84,7 +85,13 @@ export interface StaticFinding {
   message: string;
 }
 
+export type TestOutcome = "PASS" | "FAIL" | "SKIPPED";
 export interface EvidenceRecord {
+  base_sha?: string;
+  head_sha?: string;
+  test_results?: Map<string, TestOutcome>;
+  plan_changes?: string[];
+  approved_plan?: { sha: string; hash: string };
   changed_files: string[];
   existing_files: Set<string>;
   file_contents: Map<string, string>;
@@ -97,11 +104,12 @@ export interface CriterionResult {
   criterion_id: string;
   status: "PASS" | "FAIL" | "SKIPPED_LLM";
   lie_type?: LieType;
-  verifier: "static_fs" | "static_detector" | "static_symbol" | "ast_semantic" | "llm_judge";
+  verifier: "static_fs" | "test_runner" | "static_detector" | "static_symbol" | "ast_semantic" | "llm_judge";
   evidence: {
     file?: string;
     line?: number;
     snippet?: string;
+    test_status?: TestOutcome | "NOT_RUN";
     reason?: string;
   };
 }
@@ -170,7 +178,11 @@ export interface GapReport {
   report_version: string;
   generated_at: string;
   plan_hash: string;
+  plan_changes?: string[];
+  approved_plan?: { sha: string; hash: string };
   git_context: {
+    base_sha?: string;
+    head_sha?: string;
     base_ref: string;
     head_ref: string;
   };

@@ -383,22 +383,10 @@ function extractRuleConstraints(description: string): ExtractedRuleConstraints {
   };
 }
 
-interface GuardInfo {
-  pos: number;
-  hasComparison: boolean;
-  hasRejectOrThrow: boolean;
-  statusCodes: number[];
-}
-
-function analyzeFileControlFlow(sf: ts.SourceFile): {
-  guards: GuardInfo[];
-  externalCallPositions: number[];
-  allStatusCodes: Set<number>;
-} {
-  const guards: GuardInfo[] = [];
-  const externalCallPositions: number[] = [];
-  const allStatusCodes = new Set<number>();
-
+// Only a direct guard in the selected function can establish early-return ordering.
+function analyzeFunction(sf: ts.SourceFile, body: ts.Block) {
+  const guards: Array<{end: number; hasComparison: boolean; codes: Set<number>}> = [];
+  const calls: number[] = [];
   const hasComparisonExpr = (expr: ts.Expression): boolean => {
     let found = false;
     const walk = (n: ts.Node) => {
@@ -429,57 +417,30 @@ function analyzeFileControlFlow(sf: ts.SourceFile): {
     return found;
   };
 
-  const inspectBranch = (stmt: ts.Statement): { hasRejectOrThrow: boolean; statusCodes: number[] } => {
-    let hasRejectOrThrow = false;
-    const codes: number[] = [];
-    const walk = (n: ts.Node) => {
-      if (ts.isThrowStatement(n)) {
-        hasRejectOrThrow = true;
-      }
-      if (ts.isReturnStatement(n)) {
-        hasRejectOrThrow = true;
-      }
-      if (ts.isNumericLiteral(n)) {
-        const val = Number(n.text);
-        if (val >= 400 && val <= 599) {
-          codes.push(val);
-          hasRejectOrThrow = true;
-        }
-      }
-      ts.forEachChild(n, walk);
-    };
-    walk(stmt);
-    return { hasRejectOrThrow, statusCodes: codes };
+  const inspectCall = (node: ts.Node) => {
+    if (ts.isFunctionLike(node)) return;
+    if (ts.isCallExpression(node) && EXTERNAL_CALL_RE.test(node.expression.getText(sf))) {
+      calls.push(node.getStart(sf));
+    }
+    ts.forEachChild(node, inspectCall);
   };
-
-  const visit = (node: ts.Node) => {
-    if (ts.isNumericLiteral(node)) {
-      const val = Number(node.text);
-      if (val >= 400 && val <= 599) allStatusCodes.add(val);
-    }
-
-    if (ts.isIfStatement(node)) {
-      const branch = inspectBranch(node.thenStatement);
-      guards.push({
-        pos: node.getStart(sf),
-        hasComparison: hasComparisonExpr(node.expression),
-        hasRejectOrThrow: branch.hasRejectOrThrow,
-        statusCodes: branch.statusCodes,
-      });
-    }
-
-    if (ts.isCallExpression(node)) {
-      const calleeText = node.expression.getText(sf);
-      if (EXTERNAL_CALL_RE.test(calleeText)) {
-        externalCallPositions.push(node.getStart(sf));
+  inspectCall(body);
+  for (const stmt of body.statements) {
+    if (!ts.isIfStatement(stmt)) continue;
+    const branch = stmt.thenStatement;
+    const exit = ts.isBlock(branch) ? branch.statements[branch.statements.length - 1] : branch;
+    if (!exit || !(ts.isReturnStatement(exit) || ts.isThrowStatement(exit))) continue;
+    const codes = new Set<number>();
+    const value = exit.expression;
+    if (value && ts.isObjectLiteralExpression(value)) {
+      for (const prop of value.properties) {
+        if (ts.isPropertyAssignment(prop) && ["status", "statusCode"].includes(prop.name.getText(sf)) &&
+            ts.isNumericLiteral(prop.initializer)) codes.add(Number(prop.initializer.text));
       }
     }
-
-    ts.forEachChild(node, visit);
-  };
-
-  visit(sf);
-  return { guards, externalCallPositions, allStatusCodes };
+    guards.push({ end: stmt.getEnd(), hasComparison: hasComparisonExpr(stmt.expression), codes });
+  }
+  return { guards, calls };
 }
 
 /**
@@ -489,7 +450,8 @@ function analyzeFileControlFlow(sf: ts.SourceFile): {
  */
 export function evaluateSemanticRuleLocally(
   criterion: AcceptanceCriterion,
-  relatedFileContents: Record<string, string>
+  relatedFileContents: Record<string, string>,
+  expectedSymbols: string[] = []
 ): LocalSemanticCheckResult {
   const constraints = extractRuleConstraints(criterion.description);
   if (!constraints.hasStructuredSignal) {
@@ -515,92 +477,44 @@ export function evaluateSemanticRuleLocally(
     };
   }
 
-  const allGuards: GuardInfo[] = [];
-  const allExternalCalls: number[] = [];
-  const allStatusCodes = new Set<number>();
-  // Track per-file ordering accurately
-  let orderingSatisfiedInAnyFile = false;
-  let orderingViolatedInAnyFile = false;
-
+  const uncertain = (reason: string): LocalSemanticCheckResult => ({
+    verdict: "UNCERTAIN", confidence: 0.5, noul_violation_probability: 0.52,
+    reason, checked_constraints: [],
+  });
+  const targets: Array<{ sf: ts.SourceFile; body: ts.Block }> = [];
   for (const [file, content] of tsEntries) {
     const sf = parseTsAst(file, content);
     if (!sf) continue;
-    const flow = analyzeFileControlFlow(sf);
-    allGuards.push(...flow.guards);
-    allExternalCalls.push(...flow.externalCallPositions);
-    for (const code of flow.allStatusCodes) allStatusCodes.add(code);
-
-    const matchingGuards = flow.guards.filter((g) => {
-      const condOk = !constraints.requiresGuardCondition || g.hasComparison;
-      const errOk = !constraints.requiresErrorOrReject || g.hasRejectOrThrow;
-      const codeOk =
-        constraints.expectedStatusCodes.length === 0 ||
-        constraints.expectedStatusCodes.some((c) => g.statusCodes.includes(c));
-      return condOk && errOk && codeOk;
-    });
-
-    if (constraints.requiresBeforeExternalCall && flow.externalCallPositions.length > 0) {
-      const firstExternalPos = Math.min(...flow.externalCallPositions);
-      if (matchingGuards.some((g) => g.pos < firstExternalPos)) {
-        orderingSatisfiedInAnyFile = true;
-      } else if (matchingGuards.length > 0) {
-        orderingViolatedInAnyFile = true;
+    const visit = (n: ts.Node) => {
+      if (ts.isFunctionDeclaration(n) || ts.isMethodDeclaration(n) || ts.isArrowFunction(n) || ts.isFunctionExpression(n)) {
+        const name = n.name?.getText(sf) ?? (ts.isVariableDeclaration(n.parent) ? n.parent.name.getText(sf) : "");
+        if (n.body && ts.isBlock(n.body) && (!expectedSymbols.length || expectedSymbols.includes(`${file}#${name}`))) {
+          targets.push({ sf, body: n.body });
+        }
+        return;
       }
-    }
-  }
-
-  const checked: string[] = [];
-  const failures: string[] = [];
-
-  if (constraints.requiresGuardCondition) {
-    checked.push("guard_condition");
-    const hasGuard = allGuards.some((g) => g.hasComparison && g.hasRejectOrThrow);
-    if (!hasGuard) {
-      failures.push("조건 비교(if/불일치) 후 조기 반환 또는 예외(throw) 가드 절 누락");
-    }
-  }
-
-  if (constraints.expectedStatusCodes.length > 0) {
-    checked.push(`status_code(${constraints.expectedStatusCodes.join(",")})`);
-    const hasExpectedCode = constraints.expectedStatusCodes.some((c) => allStatusCodes.has(c));
-    const hasGuardedCode = allGuards.some(
-      (g) =>
-        g.hasComparison &&
-        constraints.expectedStatusCodes.some((c) => g.statusCodes.includes(c))
-    );
-    if (!hasExpectedCode) {
-      failures.push(
-        `명세된 에러 상태 코드(${constraints.expectedStatusCodes.join("/")}) 반환 로직 부재`
-      );
-    } else if (constraints.requiresGuardCondition && !hasGuardedCode) {
-      failures.push(
-        `상태 코드(${constraints.expectedStatusCodes.join("/")})가 조건 가드 분기 안에서 반환되지 않음`
-      );
-    }
-  }
-
-  if (constraints.requiresBeforeExternalCall && allExternalCalls.length > 0) {
-    checked.push("pre_call_ordering");
-    if (orderingViolatedInAnyFile && !orderingSatisfiedInAnyFile) {
-      failures.push("검증 가드 절이 외부 API/SDK 호출 이후에 위치함 (호출 전 선검증 위반)");
-    }
-  }
-
-  if (failures.length > 0) {
-    return {
-      verdict: "FAIL",
-      confidence: 0.89,
-      noul_violation_probability: 0.9,
-      reason: `로컬 AST 의미 검증 실패: ${failures.join("; ")}`,
-      checked_constraints: checked,
+      ts.forEachChild(n, visit);
     };
+    visit(sf);
   }
-
-  return {
-    verdict: "PASS",
-    confidence: 0.86,
-    noul_violation_probability: 0.1,
-    reason: `로컬 AST 의미 검증 통과 (${checked.join(", ")} 충족 확인)`,
-    checked_constraints: checked,
-  };
+  if (targets.length !== 1) return uncertain("의미 규칙을 단일 대상 함수에 연결할 수 없습니다.");
+  const { guards, calls } = analyzeFunction(targets[0].sf, targets[0].body);
+  const matching = guards.filter(g => (!constraints.requiresGuardCondition || g.hasComparison) &&
+    constraints.expectedStatusCodes.every(code => g.codes.has(code)));
+  const checked = ["function_guard"];
+  if (!matching.length && constraints.requiresGuardCondition && !calls.length && !guards.length) {
+    return { verdict: "FAIL", confidence: 0.89, noul_violation_probability: 0.9,
+      reason: "대상 함수에 필요한 검증 가드가 없습니다.", checked_constraints: checked };
+  }
+  if (!matching.length) return uncertain("대상 함수의 조건 분기에서 요구한 반환을 확인할 수 없습니다.");
+  if (constraints.requiresBeforeExternalCall) {
+    if (!calls.length) return uncertain("대상 함수에서 외부 호출 순서를 증명할 수 없습니다.");
+    checked.push("pre_call_ordering");
+    if (!matching.some(g => g.end < calls[0])) {
+      return { verdict: "FAIL", confidence: 0.89, noul_violation_probability: 0.9,
+        reason: "외부 호출 전 가드 조건을 충족하지 못했습니다.", checked_constraints: checked };
+    }
+  }
+  return { verdict: "PASS", confidence: 0.86, noul_violation_probability: 0.1,
+    reason: "대상 함수의 직접 가드와 반환을 확인했습니다.", checked_constraints: checked };
 }

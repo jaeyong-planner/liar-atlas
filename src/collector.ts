@@ -1,22 +1,51 @@
-import { execSync } from "child_process";
-import * as fs from "fs";
+import { execFileSync } from "child_process";
 import * as path from "path";
-import { normalizeRepoPath } from "./parser";
+import { readTestResults } from "./test-results";
+import { assertValidPlan, comparePlanScope, normalizeRepoPath, parsePlanText } from "./parser";
 import { EvidenceRecord, PlanManifest } from "./types";
 
 const MAX_UNREFERENCED_FILE_BYTES = 1024 * 1024; // 1 MB cap for non-plan files
 
-function safeExec(cmd: string, cwd: string): string {
-  try {
-    return execSync(cmd, {
-      cwd,
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: 64 * 1024 * 1024,
-    });
-  } catch {
-    return "";
+const MAX_REFERENCED_BYTES = 16 * 1024 * 1024;
+const MAX_BATCH_BYTES = 64 * 1024 * 1024;
+
+function git(cwd: string, args: string[], input?: string): Buffer {
+  return execFileSync("git", args, { cwd, input, maxBuffer: MAX_BATCH_BYTES,
+    stdio: ["pipe", "pipe", "pipe"] });
+}
+
+function resolveCommit(root: string, ref: string): string {
+  return git(root, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).toString().trim();
+}
+
+function repoPath(name: string): string {
+  const file = normalizeRepoPath(name);
+  if (!file || path.win32.isAbsolute(file) || file.includes(":") ||
+      file.split("/").some(part => !part || part === ".." || part === ".") || /[\x00-\x1f]/.test(file)) {
+    throw new Error(`Invalid repository path: ${file}`);
   }
+  return file;
+}
+
+type TreeEntry = { id: string; size: number };
+function readTree(root: string, sha: string, file?: string): Map<string, TreeEntry> {
+  const args = ["--literal-pathspecs", "ls-tree", "-r", "-l", "-z", sha];
+  if (file) args.push("--", repoPath(file));
+  const entries = new Map<string, TreeEntry>();
+  for (const line of git(root, args).toString().split("\0")) {
+    // Accept only ordinary blobs (100644/100755), never symlinks or submodules.
+    const match = line.match(/^100(?:644|755) blob ([0-9a-f]+) +(\d+)\t([\s\S]+)$/);
+    if (match) entries.set(match[3], { id: match[1], size: Number(match[2]) });
+  }
+  return entries;
+}
+
+function readPlanAtCommit(root: string, sha: string, file: string): string | undefined {
+  const name = repoPath(file);
+  const entry = readTree(root, sha, name).get(name);
+  if (!entry) return undefined;
+  if (entry.size > MAX_REFERENCED_BYTES) throw new Error(`Plan exceeds size limit: ${name}`);
+  return git(root, ["cat-file", "blob", entry.id]).toString();
 }
 
 /**
@@ -96,17 +125,19 @@ export function collectEvidence(
   baseRef: string,
   headRef: string
 ): EvidenceRecord {
-  // 1. Single git call for changed file list
-  const diffFilesRaw = safeExec(`git diff --name-only ${baseRef}..${headRef}`, repoRoot).trim();
-  const changed_files = diffFilesRaw
-    ? diffFilesRaw.split(/\r?\n/).filter(Boolean).map(normalizeRepoPath)
-    : [];
+  const baseSha = resolveCommit(repoRoot, baseRef);
+  const headSha = resolveCommit(repoRoot, headRef);
+  return collectAtCommits(repoRoot, manifest, baseSha, headSha);
+}
 
-  // 2. Single unified git diff call instead of N per-file subprocesses
-  const unifiedDiff =
-    changed_files.length > 0
-      ? safeExec(`git diff -U0 --no-color ${baseRef}..${headRef}`, repoRoot)
-      : "";
+function collectAtCommits(repoRoot: string, manifest: PlanManifest, baseSha: string, headSha: string): EvidenceRecord {
+  const range = `${baseSha}..${headSha}`;
+  const changed_files = git(repoRoot, ["diff", "--no-renames", "--name-only", "-z", range, "--"])
+    .toString().split("\0").filter(Boolean);
+  const unifiedDiff = changed_files.length ? git(repoRoot, [
+    "-c", "core.quotePath=false", "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
+    "-U0", "--no-color", range, "--",
+  ]).toString() : "";
   const { diff_by_file, added_lines_by_file } = parseUnifiedDiff(unifiedDiff);
 
   // 3. Collect all plan-referenced files + changed files
@@ -132,20 +163,38 @@ export function collectEvidence(
   const existing_files = new Set<string>();
   const file_contents = new Map<string, string>();
 
-  for (const relPath of candidatePaths) {
-    const absPath = path.resolve(repoRoot, relPath);
-    if (!fs.existsSync(absPath)) continue;
-    const stat = fs.statSync(absPath);
-    if (!stat.isFile()) continue;
-
-    existing_files.add(relPath);
-    // Always read plan-referenced files; cap unreferenced changed files to avoid OOM on giant lockfiles/binaries
-    if (planReferenced.has(relPath) || stat.size <= MAX_UNREFERENCED_FILE_BYTES) {
-      file_contents.set(relPath, fs.readFileSync(absPath, "utf-8"));
+  const tree = readTree(repoRoot, headSha);
+  const files: Array<[string, TreeEntry]> = [];
+  let totalBytes = 0;
+  for (const name of candidatePaths) {
+    if (planReferenced.has(name)) repoPath(name);
+    const entry = tree.get(name);
+    if (!entry) continue;
+    existing_files.add(name);
+    if (!planReferenced.has(name) && entry.size > MAX_UNREFERENCED_FILE_BYTES) continue;
+    totalBytes += entry.size + 128;
+    if (entry.size > MAX_REFERENCED_BYTES || totalBytes > MAX_BATCH_BYTES) {
+      throw new Error(`Evidence exceeds collection limit at ${name}`);
     }
+    files.push([name, entry]);
   }
 
+  if (files.length) {
+    const input = files.map(([, entry]) => entry.id).join("\n") + "\n";
+    const output = git(repoRoot, ["cat-file", "--batch"], input);
+    let offset = 0;
+    for (const [name, entry] of files) {
+      const end = output.indexOf(10, offset);
+      if (end < 0 || output.toString("ascii", offset, end) !== `${entry.id} blob ${entry.size}`) {
+        throw new Error(`Incomplete Git evidence for ${name}`);
+      }
+      file_contents.set(name, output.toString("utf8", end + 1, end + 1 + entry.size));
+      offset = end + entry.size + 2;
+    }
+  }
   return {
+    base_sha: baseSha,
+    head_sha: headSha,
     changed_files,
     existing_files,
     file_contents,
@@ -153,4 +202,28 @@ export function collectEvidence(
     added_lines_by_file,
     findings: [],
   };
+}
+
+/** Shared CLI/SDK entry point. Plan, files, test results and scope are bound to resolved commits. */
+export function collectPlanAudit(root: string, file: string, baseRef: string, headRef: string,
+  options: { approvedPlanRef?: string; testResultsFile?: string } = {}) {
+  const baseSha = resolveCommit(root, baseRef);
+  const headSha = resolveCommit(root, headRef);
+  const name = path.relative(root, path.resolve(root, file));
+  const source = readPlanAtCommit(root, headSha, name);
+  if (source === undefined) throw new Error(`Plan missing from audited commit: ${name}`);
+  const manifest = parsePlanText(name, source);
+  assertValidPlan(manifest);
+  const evidence = collectAtCommits(root, manifest, baseSha, headSha);
+  if (options.testResultsFile) evidence.test_results = readTestResults(options.testResultsFile, headSha);
+  const approvedSha = options.approvedPlanRef ? resolveCommit(root, options.approvedPlanRef) : baseSha;
+  const previous = readPlanAtCommit(root, approvedSha, name);
+  if (options.approvedPlanRef && previous === undefined) throw new Error("Approved plan missing from specified revision.");
+  if (previous !== undefined) {
+    const approved = parsePlanText(name, previous);
+    assertValidPlan(approved);
+    evidence.approved_plan = { sha: approvedSha, hash: approved.plan_hash };
+    evidence.plan_changes = comparePlanScope(approved, manifest);
+  }
+  return { manifest, evidence };
 }
