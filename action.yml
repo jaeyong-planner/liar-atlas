@@ -1,0 +1,101 @@
+name: "LiarAtlas Verification Gate"
+description: "Detects missing, stubbed, or stalled AI tasks against ROADMAP/TASK plans and blocks incomplete PRs."
+author: "jaeyong-planner"
+
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  plan-file:
+    description: "Path to the PLAN.md or TASK.md file"
+    required: false
+    default: "TASK.md"
+  base-ref:
+    description: "Git base branch/ref to diff against"
+    required: false
+    default: "main"
+  fail-on-lie:
+    description: "Fail the workflow and block merge if gate_status is FAIL"
+    required: false
+    default: "true"
+  github-token:
+    description: "GitHub token for posting PR comments"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  gate-status:
+    description: "PASS or FAIL"
+    value: ${{ steps.parse.outputs.gate_status }}
+  actual-completion-rate:
+    description: "Measured completion rate (0.0 - 1.0)"
+    value: ${{ steps.parse.outputs.actual_rate }}
+  lie-gap-score:
+    description: "Gap between claimed and actual completion"
+    value: ${{ steps.parse.outputs.lie_gap }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: "20"
+
+    - name: Run LiarAtlas Audit
+      id: audit
+      shell: bash
+      continue-on-error: true
+      run: |
+        mkdir -p liar-atlas-output
+        npx --yes liar-atlas check \
+          --plan "${{ inputs.plan-file }}" \
+          --base "origin/${{ inputs.base-ref }}" \
+          --head "HEAD" \
+          --out-json "liar-atlas-output/gap-report.json" \
+          --out-md "liar-atlas-output/gap-report.md"
+
+    - name: Parse Report Metrics
+      id: parse
+      shell: bash
+      run: |
+        if [ ! -f "liar-atlas-output/gap-report.json" ]; then
+          echo "gate_status=FAIL" >> "$GITHUB_OUTPUT"
+          echo "actual_rate=0" >> "$GITHUB_OUTPUT"
+          echo "lie_gap=1" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        echo "gate_status=$(jq -r '.summary.gate_status' liar-atlas-output/gap-report.json)" >> "$GITHUB_OUTPUT"
+        echo "actual_rate=$(jq -r '.summary.actual_completion_rate' liar-atlas-output/gap-report.json)" >> "$GITHUB_OUTPUT"
+        echo "lie_gap=$(jq -r '.summary.lie_gap_score' liar-atlas-output/gap-report.json)" >> "$GITHUB_OUTPUT"
+
+    - name: Upsert PR Comment with Gap Report
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        github-token: ${{ inputs.github-token }}
+        script: |
+          const fs = require('fs');
+          const marker = '<!-- liar-atlas-report -->';
+          let body = `${marker}\n`;
+          body += fs.existsSync('liar-atlas-output/gap-report.md')
+            ? fs.readFileSync('liar-atlas-output/gap-report.md', 'utf8')
+            : '### LiarAtlas Verification Error\n`gap-report.md` 생성에 실패했습니다.';
+          const { owner, repo } = context.repo;
+          const issue_number = context.issue.number;
+          const { data: comments } = await github.rest.issues.listComments({ owner, repo, issue_number, per_page: 100 });
+          const existing = comments.find(c => c.body && c.body.includes(marker));
+          if (existing) {
+            await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+          } else {
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+          }
+
+    - name: Enforce Merge Gate
+      shell: bash
+      run: |
+        if [ "${{ steps.parse.outputs.gate_status }}" != "PASS" ] && [ "${{ inputs.fail-on-lie }}" = "true" ]; then
+          echo "::error title=LiarAtlas Gate Failed::Incomplete, stubbed, or stalled tasks detected."
+          exit 1
+        fi

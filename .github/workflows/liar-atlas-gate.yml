@@ -1,0 +1,26 @@
+name: LiarAtlas Verification Gate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify-plan-coverage:
+    name: Verify TASK Completion
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run LiarAtlas Gate
+        uses: jaeyong-planner/liar-atlas@v0.1.0
+        with:
+          plan-file: "TASK.md"
+          base-ref: ${{ github.base_ref }}
+          fail-on-lie: "true"

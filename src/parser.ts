@@ -1,0 +1,211 @@
+import * as fs from "fs";
+import * as crypto from "crypto";
+import {
+  AcceptanceCriterion,
+  CriterionType,
+  GoalItem,
+  PlanManifest,
+  RoadmapPhase,
+  TaskItem,
+  WorkflowStage,
+} from "./types";
+
+export function parsePlanMarkdown(filePath: string): PlanManifest {
+  const raw = fs.readFileSync(filePath, "utf-8");
+  const lines = raw.split(/\r?\n/);
+  const planHash = "sha256:" + crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+
+  const goals: GoalItem[] = [];
+  const roadmap: RoadmapPhase[] = [];
+  const workflow_stages: WorkflowStage[] = [];
+  const tasks: TaskItem[] = [];
+
+  let currentTask: TaskItem | null = null;
+  let currentListKey: "artifacts" | "symbols" | "tests" | "ac" | null = null;
+
+  const goalRe = /^###\s+\[(G-\d+)\]\s+(.+)$/;
+  const phaseRe = /^###\s+\[(P-\d+)\]\s+(.+)$/;
+  const stageRe = /^###\s+\[(W-\d+)\]\s+(.+)$/;
+  const taskRe = /^###\s+-\s+\[([ xX])\]\s+\[(T-\d+)\]\s+(.+)$/;
+  const inlineTagRe = /^-\s+\*\*@(goal|phase|stage|env|artifacts|symbols|tests)\*\*:\s*(.*)$/;
+  const acHeaderRe = /^-\s+\*\*Acceptance Criteria.*\*\*:/i;
+  const acItemRe = /^\s*-\s+\[(AC-\d+-\d+)\]\s+\*\*(file_exists|ast_symbol|test_pass|semantic_rule)\*\*:\s*(.+)$/;
+  const subListRe = /^\s+-\s+`?([^`\n]+)`?/;
+
+  const flushTask = () => {
+    if (!currentTask) return;
+    // Ensure every @artifacts and @symbols entry has a deterministic criterion if not explicitly listed
+    for (const artifact of currentTask.expected_artifacts) {
+      const exists = currentTask.acceptance_criteria.some(
+        (c) => c.type === "file_exists" && c.target === artifact
+      );
+      if (!exists) {
+        currentTask.acceptance_criteria.push({
+          criterion_id: `${currentTask.task_id}-FS-${currentTask.acceptance_criteria.length + 1}`,
+          type: "file_exists",
+          target: artifact,
+          description: `Artifact file must exist: ${artifact}`,
+          required: true,
+        });
+      }
+    }
+    for (const sym of currentTask.expected_symbols) {
+      const exists = currentTask.acceptance_criteria.some(
+        (c) => c.type === "ast_symbol" && c.target === sym
+      );
+      if (!exists) {
+        currentTask.acceptance_criteria.push({
+          criterion_id: `${currentTask.task_id}-SYM-${currentTask.acceptance_criteria.length + 1}`,
+          type: "ast_symbol",
+          target: sym,
+          description: `Symbol must be implemented: ${sym}`,
+          required: true,
+        });
+      }
+    }
+    tasks.push(currentTask);
+    currentTask = null;
+    currentListKey = null;
+  };
+
+  for (const line of lines) {
+    const gMatch = line.match(goalRe);
+    if (gMatch) {
+      flushTask();
+      goals.push({ goal_id: gMatch[1], title: gMatch[2].trim() });
+      continue;
+    }
+
+    const pMatch = line.match(phaseRe);
+    if (pMatch) {
+      flushTask();
+      roadmap.push({ phase_id: pMatch[1], name: pMatch[2].trim(), task_ids: [] });
+      continue;
+    }
+
+    const wMatch = line.match(stageRe);
+    if (wMatch) {
+      flushTask();
+      workflow_stages.push({
+        stage_id: wMatch[1],
+        order: workflow_stages.length + 1,
+        name: wMatch[2].trim(),
+      });
+      continue;
+    }
+
+    const tMatch = line.match(taskRe);
+    if (tMatch) {
+      flushTask();
+      currentTask = {
+        task_id: tMatch[2],
+        title: tMatch[3].trim(),
+        declared_done_in_doc: tMatch[1].toLowerCase() === "x",
+        external_dependencies: [],
+        expected_artifacts: [],
+        expected_symbols: [],
+        expected_tests: [],
+        acceptance_criteria: [],
+      };
+      continue;
+    }
+
+    if (!currentTask) continue;
+
+    const tagMatch = line.match(inlineTagRe);
+    if (tagMatch) {
+      const key = tagMatch[1];
+      const val = tagMatch[2].replace(/`/g, "").trim();
+      currentListKey = null;
+
+      if (key === "goal" && val) currentTask.goal_id = val;
+      else if (key === "phase" && val) currentTask.phase_id = val;
+      else if (key === "stage" && val) currentTask.workflow_stage_id = val;
+      else if (key === "env" && val) {
+        currentTask.external_dependencies.push(
+          ...val.split(",").map((s) => s.trim()).filter(Boolean)
+        );
+      } else if (key === "artifacts") {
+        currentListKey = "artifacts";
+        if (val) currentTask.expected_artifacts.push(val);
+      } else if (key === "symbols") {
+        currentListKey = "symbols";
+        if (val) currentTask.expected_symbols.push(val);
+      } else if (key === "tests") {
+        currentListKey = "tests";
+        if (val) currentTask.expected_tests.push(val);
+      }
+      continue;
+    }
+
+    if (acHeaderRe.test(line)) {
+      currentListKey = "ac";
+      continue;
+    }
+
+    if (currentListKey === "ac") {
+      const acMatch = line.match(acItemRe);
+      if (acMatch) {
+        const type = acMatch[2] as CriterionType;
+        const desc = acMatch[3].trim();
+        const backtickTarget = desc.match(/`([^`]+)`/);
+        const criterion: AcceptanceCriterion = {
+          criterion_id: acMatch[1],
+          type,
+          target: backtickTarget ? backtickTarget[1] : desc,
+          description: desc,
+          required: true,
+        };
+        currentTask.acceptance_criteria.push(criterion);
+      }
+      continue;
+    }
+
+    if (currentListKey && (currentListKey === "artifacts" || currentListKey === "symbols" || currentListKey === "tests")) {
+      const subMatch = line.match(subListRe);
+      if (subMatch) {
+        const cleaned = subMatch[1].replace(/\s*\(.*?\)\s*$/, "").trim();
+        if (currentListKey === "artifacts") currentTask.expected_artifacts.push(cleaned);
+        if (currentListKey === "symbols") currentTask.expected_symbols.push(cleaned);
+        if (currentListKey === "tests") currentTask.expected_tests.push(cleaned);
+      }
+    }
+  }
+
+  flushTask();
+
+  return {
+    manifest_version: "1.0.0",
+    generated_at: new Date().toISOString(),
+    source_file: filePath,
+    plan_hash: planHash,
+    goals,
+    roadmap,
+    workflow_stages,
+    tasks,
+  };
+}
+
+export function lintPlanManifest(manifest: PlanManifest): string[] {
+  const warnings: string[] = [];
+  const vagueWords = ["적절히", "잘 동작", "알맞게", "정상적으로 처리", "properly", "as expected"];
+
+  if (manifest.tasks.length === 0) {
+    warnings.push("[ERROR] 파싱된 TASK가 없습니다. `### - [ ] [T-001] 제목` 형식을 확인하세요.");
+  }
+
+  for (const task of manifest.tasks) {
+    if (task.expected_artifacts.length === 0) {
+      warnings.push(`[WARN] ${task.task_id}: @artifacts가 비어 있어 파일 존재 검증을 수행할 수 없습니다.`);
+    }
+    if (task.acceptance_criteria.length === 0) {
+      warnings.push(`[WARN] ${task.task_id}: Acceptance Criteria가 없습니다.`);
+    }
+    for (const ac of task.acceptance_criteria) {
+      if (vagueWords.some((w) => ac.description.includes(w))) {
+        warnings.push(`[WARN] ${task.task_id} (${ac.criterion_id}): 모호한 완료 조건('${ac.description}')을 구체적 입출력/에러로 수정하세요.`);
+      }
+    }
+  }
+  return warnings;
+}

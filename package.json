@@ -1,0 +1,20 @@
+{
+  "name": "liar-atlas",
+  "version": "0.1.0",
+  "description": "Independent verification harness that catches AI fake completions, stubs, and stalled tasks against ROADMAP/GOAL/TASK plans.",
+  "main": "dist/cli.js",
+  "bin": {
+    "liar-atlas": "dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "check": "node dist/cli.js check",
+    "lint": "node dist/cli.js lint"
+  },
+  "keywords": ["ai-agent", "verification", "ci", "github-actions", "static-analysis"],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "typescript": "^5.4.0"
+  }
+}
