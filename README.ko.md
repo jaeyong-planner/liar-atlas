@@ -54,6 +54,243 @@ node dist/cli.js check \
 
 ---
 
+## CLI를 통해 사용하는 방법
+
+### 1. 설치 및 실행 방식
+
+프로젝트를 클론·빌드한 뒤 `npm link`를 실행하면 어느 리포지토리에서나 `liar-atlas` 명령을 직접 호출할 수 있습니다.
+
+```bash
+# 방법 A: 전역 CLI로 링크 (추천)
+git clone https://github.com/jaeyong-planner/liar-atlas.git
+cd liar-atlas
+npm install && npm run build
+npm link
+
+# 이후 원하는 대상 프로젝트 루트에서 바로 실행
+cd /path/to/your-project
+liar-atlas lint --plan TASK.md
+liar-atlas check --plan TASK.md --base main --head HEAD
+
+# 방법 B: 빌드 산출물 직접 실행 또는 npm script 사용
+node /path/to/liar-atlas/dist/cli.js check --plan TASK.md --base main --head HEAD
+npm run lint -- --plan TASK.example.md
+npm run check -- --plan TASK.example.md --base main --head HEAD
+```
+
+### 2. 서브커맨드 및 옵션 레퍼런스
+
+LiarAtlas CLI는 `lint`와 `check` 두 가지 서브커맨드를 제공합니다(커맨드 생략 시 기본값 `check`).
+
+#### `liar-atlas lint` — 계획서 사전 점검
+`TASK.md`에 태스크 누락, 빈 `@artifacts`, 모호한 완료 조건(`적절히`, `잘 동작`, `properly`, `as expected` 등)이 없는지 작업 시작 전에 검사합니다.
+
+```bash
+liar-atlas lint --plan TASK.md
+```
+
+#### `liar-atlas check` — 실제 코드·Git Diff 대조 검증
+대상 커밋의 계획서와 같은 커밋의 파일·AST·Git diff를 1:1 대조해 JSON/Markdown 리포트와 Delta Re-prompt를 생성합니다.
+
+| 옵션 (CLI 플래그) | 환경변수 대체 | 기본값 | 설명 |
+| :--- | :--- | :--- | :--- |
+| `--plan <path>` | - | `TASK.md` | 검증할 계획서 마크다운 파일 경로 |
+| `--base <ref>` | - | `main` | Git Diff 기준 브랜치/커밋 (예: `main`, `origin/main`, `HEAD~1`) |
+| `--head <ref>` | - | `HEAD` | Git Diff 비교 대상 브랜치/커밋 |
+| `--out-json <path>` | - | `gap-report.json` | 구조화된 판정 결과 JSON 저장 경로 |
+| `--out-md <path>` | - | `gap-report.md` | PR 코멘트·Delta Re-prompt용 Markdown 리포트 저장 경로 |
+| `--slm-url <url>` | `LIAR_ATLAS_SLM_URL` | *(미설정)* | Tier 3 SLM/LLM 서버 기본 URL (**`/v1` 제외**, 예: `http://127.0.0.1:11434`) |
+| `--slm-model <model>` | `LIAR_ATLAS_SLM_MODEL` | *(미설정)* | Tier 3에서 사용할 모델명 (예: `qwen2.5-coder:3b`, `gpt-4o-mini`) |
+| `--slm-provider <type>` | `LIAR_ATLAS_SLM_PROVIDER` | `ollama` | 프로토콜 종류: `ollama` (`/api/chat`) 또는 `openai` (`/v1/chat/completions`) |
+| *(환경변수 전용)* | `LIAR_ATLAS_SLM_API_KEY` | *(미설정)* | OpenAI 호환 서버나 외부 LLM API 호출 시 `Authorization: Bearer` 토큰 |
+
+저장소 루트에서 계획과 구현을 커밋한 뒤 `check`를 실행합니다. 필수 기준 하나라도 실패하면 병합이 차단됩니다. 기존 계획은 기본적으로 base 커밋의 같은 경로에서 읽습니다. 별도 승인본은 `--approved-plan-ref <ref>`로 지정할 수 있습니다. 승인본의 태스크 삭제와 기존 기준 변경은 검토가 필요합니다.
+
+`@tests` 또는 `test_pass`를 사용하면 신뢰하는 CI 테스트 러너가 생성한 결과를 `--test-results <path>`로 전달하세요. Action 입력은 `test-results`입니다. 러너는 해당 파일의 모든 테스트가 실행되고 성공해야 `PASS`를 기록합니다. 실패는 `FAIL`, 일부라도 미실행이면 `SKIPPED`로 기록합니다. 결과가 없으면 Atlas는 `NOT_RUN`으로 차단합니다.
+
+```json
+{"head_sha":"<full audited commit SHA>","tests":[{"file":"tests/sum.test.js","status":"PASS"}]}
+```
+
+### 3. 종료 코드 (Exit Codes) 및 Git Hook 연동
+
+스크립트·CI·Git Hook에서 종료 코드만으로 자동 게이트를 제어할 수 있습니다.
+
+| 종료 코드 | 의미 |
+| :---: | :--- |
+| `0` | 검증 통과 (`lint` `[ERROR]` 없음 / `check` `gate_status: PASS`) |
+| `1` | 검증 실패 (`lint` `[ERROR]` 존재 / `check` `gate_status: FAIL`, 거짓 완료·누락·스텁·멈춤 탐지) |
+| `2` | 실행 오류 (계획서 파일 미존재, 알 수 없는 커맨드, 치명적 런타임 오류) |
+
+예시 — `.git/hooks/pre-push`에 등록해 미완료 코드 푸시 차단:
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [ -f "TASK.md" ]; then
+  liar-atlas check --plan TASK.md --base origin/main --head HEAD \
+    --out-json .liar-atlas/gap-report.json \
+    --out-md .liar-atlas/gap-report.md
+fi
+```
+
+---
+
+## LLM / AI 코딩 에이전트와 함께 사용하는 방법
+
+LiarAtlas는 LLM과 **세 가지 방식**으로 결합해 사용할 수 있습니다.
+
+### 1. AI 코딩 에이전트 완료 게이트 & 자동 자가 수정 루프 (Claude Code · Codex · Cursor · Antigravity 등)
+
+가장 효과가 큰 사용법은 AI 코딩 에이전트가 "작업을 완료했다"고 선언하기 전에 **반드시 `liar-atlas check`를 통과하도록 강제**하고, 실패 시 생성된 **Delta Re-prompt**만 먹여 자가 수정(self-healing) 루프를 돌리는 것입니다.
+
+```text
+[1] 계획 작성 & Lint  ──▶  [2] AI 구현  ──▶  [3] liar-atlas check 실행
+         ▲                                           │
+         │                                     PASS(0) ──▶ 완료 보고
+         │                                     FAIL(1) ──▶ gap-report.md의
+         └────────── Delta Re-prompt로 누락분만 핀셋 수정 ◀─┘   delta_reprompt 전달
+```
+
+프로젝트의 `AGENTS.md`, `CLAUDE.md`, 또는 `.cursor/rules`에 아래 규칙을 그대로 복사해 넣어 두면 에이전트가 스스로 검증·보완 루프를 수행합니다.
+
+```markdown
+## Completion Verification Rule (LiarAtlas)
+1. 구현을 시작하기 전에 `TASK.md`가 `TASK.example.md` 형식을 따르는지 `liar-atlas lint --plan TASK.md`로 확인한다.
+2. 사용자에게 "완료"를 보고하기 전에 반드시 아래 명령을 실행한다:
+   `liar-atlas check --plan TASK.md --base main --head HEAD --out-json gap-report.json --out-md gap-report.md`
+3. 종료 코드가 `0` (`gate_status: PASS`)이 될 때까지 완료를 선언하지 않는다.
+4. 실패(`exit 1`)하면 `gap-report.md`의 **Delta Re-prompt** 항목만 읽고, 이미 통과한 코드는 건드리지 않은 채 누락·스텁·멈춤 판정을 받은 태스크만 수정한 뒤 `liar-atlas check`를 재실행한다.
+5. `liar-atlas-ignore` 주석을 임의로 추가해 검사를 우회하지 않는다.
+```
+
+채팅형 LLM(ChatGPT, Claude, Gemini 웹 UI 등)을 쓸 때도 로컬에서 `liar-atlas check`를 돌린 뒤 `gap-report.md` 하단의 `<details> Delta Re-prompt` 블록(또는 `gap-report.json`의 `delta_reprompt.prompt_text`)을 그대로 복사해 붙여 넣으면 미완료분만 정확히 보완받을 수 있습니다.
+
+### 2. Tier 3 시맨틱 판정기(Semantic Judge)에 로컬 SLM / 외부 LLM 연결
+
+기본 Tier 1(정적·AST)과 Tier 2(칼리브레이션 판단)는 LLM 없이 0ms~수백ms로 동작합니다. 다만 자연어로 작성된 추상 `semantic_rule`이 남아 **`ESCALATE_SEMANTIC_JUDGE`로 분기된 태스크에 한해서만** Tier 3 LLM/SLM을 선택 호출할 수 있습니다. (서버가 꺼져 있거나 타임아웃이 나도 크래시 없이 안전 폴백합니다.)
+
+#### A. 로컬 Ollama SLM 사용 (무료 · 완전 오프라인)
+
+```bash
+# 1. 경량 코딩 모델 준비
+ollama pull qwen2.5-coder:3b
+
+# 2. CLI 플래그로 실행 (Ollama /api/chat JSON Schema 강제 모드)
+liar-atlas check \
+  --plan TASK.md \
+  --base main \
+  --head HEAD \
+  --slm-provider ollama \
+  --slm-url http://127.0.0.1:11434 \
+  --slm-model qwen2.5-coder:3b
+```
+
+#### B. OpenAI 호환 로컬 서버 (LM Studio · vLLM · llama.cpp) 사용
+
+```bash
+# 예: LM Studio (기본 포트 1234) 또는 vLLM (기본 포트 8000)
+# 주의: --slm-url에는 /v1을 붙이지 않습니다 (내부에서 /v1/chat/completions 자동 연결)
+liar-atlas check \
+  --plan TASK.md \
+  --base main \
+  --head HEAD \
+  --slm-provider openai \
+  --slm-url http://127.0.0.1:1234 \
+  --slm-model qwen2.5-coder-7b-instruct
+```
+
+#### C. 외부 상용 LLM API (OpenAI 및 OpenAI 호환 엔드포인트) 사용
+
+환경변수로 설정하면 매번 긴 플래그를 입력하지 않고 API 키도 안전하게 분리할 수 있습니다.
+
+```bash
+# Linux / macOS (bash/zsh)
+export LIAR_ATLAS_SLM_PROVIDER=openai
+export LIAR_ATLAS_SLM_URL=https://api.openai.com
+export LIAR_ATLAS_SLM_MODEL=gpt-4o-mini
+export LIAR_ATLAS_SLM_API_KEY="sk-..."
+
+liar-atlas check --plan TASK.md --base main --head HEAD
+```
+
+```powershell
+# Windows (PowerShell)
+$env:LIAR_ATLAS_SLM_PROVIDER = "openai"
+$env:LIAR_ATLAS_SLM_URL      = "https://api.openai.com"
+$env:LIAR_ATLAS_SLM_MODEL    = "gpt-4o-mini"
+$env:LIAR_ATLAS_SLM_API_KEY  = "sk-..."
+
+liar-atlas check --plan TASK.md --base main --head HEAD
+```
+
+### 3. Node.js / TypeScript 코드 및 커스텀 LLM Judge 어댑터 연동
+
+사내 LLM 게이트웨이나 Claude/Gemini SDK 등 독자적인 LLM 클라이언트를 붙이고 싶다면 `SemanticJudgeAdapter` 인터페이스를 구현해 파이프라인에 직접 주입할 수 있습니다.
+
+```ts
+import { collectPlanAudit } from "./dist/collector";
+import { evaluateAndBuildReportAsync, renderMarkdownReport } from "./dist/reporter";
+import type { SemanticJudgeAdapter } from "./dist/judge";
+
+const customLlmJudge: SemanticJudgeAdapter = {
+  name: "custom-llm-gateway",
+  async evaluateSemanticRule({ task, criterion, relatedFileContents }) {
+    // 원하는 LLM SDK(Anthropic, Gemini, 사내 API 등) 호출 후 구조화 응답 반환
+    return {
+      status: "PASS", // "PASS" | "FAIL" | "UNCERTAIN"
+      confidence: 0.92,
+      noul_violation_probability: 0.08,
+      reason: "요청 금액과 DB 주문 금액 비교 후 400 반환 확인",
+    };
+  },
+};
+
+const { manifest, evidence } = collectPlanAudit(process.cwd(), "TASK.md", "main", "HEAD");
+const report = await evaluateAndBuildReportAsync(manifest, evidence, "main", "HEAD", {
+  semanticJudge: customLlmJudge,
+});
+
+console.log(renderMarkdownReport(report));
+console.log("Delta Re-prompt:", report.delta_reprompt.prompt_text);
+```
+
+---
+
+## `TASK.md` 계획서 작성 가이드
+
+LiarAtlas가 정확하게 감사하려면 `TASK.md`에 **검증 가능한 산출물과 완료 조건**을 명시해야 합니다. 전체 예시는 [`TASK.example.md`](TASK.example.md)를 참고하세요.
+
+```markdown
+### - [x] [T-001] 결제 승인 API 핸들러 구현
+- **@goal**: `G-01`
+- **@phase**: `P-01`
+- **@stage**: `W-01`
+- **@artifacts**:
+  - `src/payments/confirm.ts`
+- **@symbols**:
+  - `src/payments/confirm.ts#confirmPayment`
+- **@tests**:
+  - `tests/payments/confirm.test.ts`
+- **@env**: `TOSS_SECRET_KEY`
+- **Acceptance Criteria**:
+  - `[AC-001-1]` **file_exists**: `src/payments/confirm.ts` 파일이 생성되어야 함
+  - `[AC-001-2]` **ast_symbol**: `src/payments/confirm.ts#confirmPayment` 함수가 구현되어야 함
+  - `[AC-001-3]` **test_pass**: `tests/payments/confirm.test.ts` 테스트가 skip 없이 통과해야 함
+  - `[AC-001-4]` **semantic_rule**: DB 주문 금액과 요청 금액이 다르면 외부 API 호출 전에 400 에러를 반환해야 함
+```
+
+- **체크박스 (`[x]` vs `[ ]`)**: AI가 문서에 완료로 표시(`claimed_done`)했는지 추적해 `Lie Gap Score`를 계산합니다.
+- **4가지 AC 유형**:
+  - `file_exists`: `@artifacts` 파일의 실제 존재 여부 확인
+  - `ast_symbol`: `파일경로#심볼명` 형식의 함수·클래스·변수 실제 선언 여부 확인 (주석 위장 차단)
+  - `test_pass`: 동일 SHA의 테스트 성공, 파일 존재 및 `it.skip`·빈 테스트·항진 assertion(`expect(true).toBe(true)`) 여부 검사
+  - `semantic_rule`: 가드 조건·에러 상태 코드·선검증 순서는 Tier 1 AST로 로컬 판정하고, 추상 자연어 규칙은 Tier 3 SLM/LLM으로 에스컬레이션
+- **불가피한 예외 억제 주석**: 레거시 코드 등에서 의도적으로 경고를 억제해야 할 때는 반드시 사유를 포함해야 합니다(`// liar-atlas-ignore: STUB-TODO-TAG reason=legacy-migration`). `reason=`이 없거나 이번 PR diff에서 새로 추가된 `liar-atlas-ignore`는 `DRIFTED`로 플래그됩니다.
+
+---
+
 ## 무엇을 잡아내나요?
 
 | 판정 상태 | 의미 | 주요 탐지 대상 |
@@ -156,11 +393,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: jaeyong-planner/liar-atlas@v0.1.0
+      - uses: jaeyong-planner/liar-atlas@<published-commit-sha>
         with:
           plan-file: "TASK.md"
           base-ref: ${{ github.base_ref }}
           fail-on-lie: "true"
+        # (선택) CI에서도 Tier 3 LLM 시맨틱 판정이 필요할 때만 env 추가
+        # env:
+        #   LIAR_ATLAS_SLM_PROVIDER: openai
+        #   LIAR_ATLAS_SLM_URL: https://api.openai.com
+        #   LIAR_ATLAS_SLM_MODEL: gpt-4o-mini
+        #   LIAR_ATLAS_SLM_API_KEY: ${{ secrets.LIAR_ATLAS_SLM_API_KEY }}
 ```
 
 ---

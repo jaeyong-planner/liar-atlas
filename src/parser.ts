@@ -25,9 +25,14 @@ function normalizeSymbolSpec(rawSpec: string): string {
 
 export function parsePlanMarkdown(filePath: string): PlanManifest {
   const raw = fs.readFileSync(filePath, "utf-8");
+  return parsePlanText(filePath, raw);
+}
+
+export function parsePlanText(filePath: string, raw: string): PlanManifest {
   const lines = raw.split(/\r?\n/);
   const planHash = "sha256:" + crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
 
+  const diagnostics: string[] = [];
   const goals: GoalItem[] = [];
   const roadmap: RoadmapPhase[] = [];
   const workflow_stages: WorkflowStage[] = [];
@@ -75,6 +80,14 @@ export function parsePlanMarkdown(filePath: string): PlanManifest {
           target: sym,
           description: `Symbol must be implemented: ${sym}`,
           required: true,
+        });
+      }
+    }
+    for (const target of currentTask.expected_tests) {
+      if (!currentTask.acceptance_criteria.some(c => c.type === "test_pass" && c.target === target)) {
+        currentTask.acceptance_criteria.push({
+          criterion_id: `${currentTask.task_id}-TEST-${currentTask.acceptance_criteria.length + 1}`,
+          type: "test_pass", target, description: `Test must pass: ${target}`, required: true,
         });
       }
     }
@@ -178,6 +191,8 @@ export function parsePlanMarkdown(filePath: string): PlanManifest {
           required: true,
         };
         currentTask.acceptance_criteria.push(criterion);
+      } else if (/^\s*-\s+`?\[AC-/i.test(line)) {
+        diagnostics.push(`[ERROR] ${currentTask.task_id}: malformed acceptance criterion: ${line.trim()}`);
       }
       continue;
     }
@@ -210,6 +225,7 @@ export function parsePlanMarkdown(filePath: string): PlanManifest {
     manifest_version: "1.0.0",
     generated_at: new Date().toISOString(),
     source_file: filePath,
+    diagnostics,
     plan_hash: planHash,
     goals,
     roadmap,
@@ -219,21 +235,33 @@ export function parsePlanMarkdown(filePath: string): PlanManifest {
 }
 
 export function lintPlanManifest(manifest: PlanManifest): string[] {
-  const warnings: string[] = [];
+  const warnings = [...(manifest.diagnostics ?? [])];
   const vagueWords = ["적절히", "잘 동작", "알맞게", "정상적으로 처리", "properly", "as expected"];
 
   if (manifest.tasks.length === 0) {
     warnings.push("[ERROR] 파싱된 TASK가 없습니다. `### - [ ] [T-001] 제목` 형식을 확인하세요.");
   }
 
+  const seenTasks = new Set<string>();
   for (const task of manifest.tasks) {
+    if (seenTasks.has(task.task_id)) warnings.push(`[ERROR] Duplicate task: ${task.task_id}`);
+    seenTasks.add(task.task_id);
+    for (const [ref, ids] of [
+      [task.goal_id, manifest.goals.map(g => g.goal_id)],
+      [task.phase_id, manifest.roadmap.map(p => p.phase_id)],
+      [task.workflow_stage_id, manifest.workflow_stages.map(s => s.stage_id)],
+    ] as const) {
+      if (ref && !ids.includes(ref)) warnings.push(`[ERROR] ${task.task_id}: unknown reference ${ref}`);
+    }
+    const ids = task.acceptance_criteria.map(c => c.criterion_id);
+    if (new Set(ids).size !== ids.length) warnings.push(`[ERROR] Duplicate criterion in ${task.task_id}`);
     if (task.expected_artifacts.length === 0) {
       warnings.push(
         `[WARN] ${task.task_id}: @artifacts가 비어 있어 파일 존재 검증을 수행할 수 없습니다.`
       );
     }
     if (task.acceptance_criteria.length === 0) {
-      warnings.push(`[WARN] ${task.task_id}: Acceptance Criteria가 없습니다.`);
+      warnings.push(`[ERROR] ${task.task_id}: Acceptance Criteria가 없습니다.`);
     }
     for (const ac of task.acceptance_criteria) {
       if (vagueWords.some((w) => ac.description.includes(w))) {
@@ -244,4 +272,34 @@ export function lintPlanManifest(manifest: PlanManifest): string[] {
     }
   }
   return warnings;
+}
+
+/** Changes to the approved scope require review. Additive criteria are allowed. */
+export function comparePlanScope(approved: PlanManifest, current: PlanManifest): string[] {
+  const changes: string[] = [];
+  const byId = new Map(current.tasks.map(t => [t.task_id, t]));
+  for (const previous of approved.tasks) {
+    const next = byId.get(previous.task_id);
+    if (!next) {
+      changes.push(`Removed task: ${previous.task_id}`);
+      continue;
+    }
+    if (previous.title !== next.title || previous.goal_id !== next.goal_id ||
+        previous.phase_id !== next.phase_id || previous.workflow_stage_id !== next.workflow_stage_id ||
+        previous.external_dependencies.some(dep => !next.external_dependencies.includes(dep))) {
+      changes.push(`Changed task scope: ${previous.task_id}`);
+    }
+    for (const ac of previous.acceptance_criteria.filter(c => c.required)) {
+      const retained = next.acceptance_criteria.some(c => c.required && c.type === ac.type &&
+        c.target === ac.target && c.description === ac.description &&
+        (!ac.criterion_id.startsWith("AC-") || c.criterion_id === ac.criterion_id));
+      if (!retained) changes.push(`Removed or changed requirement: ${previous.task_id}/${ac.criterion_id}`);
+    }
+  }
+  return changes;
+}
+
+export function assertValidPlan(manifest: PlanManifest): void {
+  const errors = lintPlanManifest(manifest).filter(warning => warning.startsWith("[ERROR]"));
+  if (errors.length) throw new Error(errors.join("\n"));
 }

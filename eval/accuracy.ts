@@ -88,6 +88,9 @@ function createMockSlmAdapter(mode: NonNullable<EvalScenario["mockSlmMode"]>): L
         ? {
             status: "PASS",
             confidence: 0.91,
+            evidence_file: "src/copy/welcome.ts",
+            evidence_line: 2,
+            evidence_quote: "return `안녕하세요, ${name}님! 가입을 진심으로 환영합니다.`;",
             noul_violation_probability: 0.08,
             reason: mode.reason,
           }
@@ -138,6 +141,7 @@ async function runScenario(scenario: EvalScenario): Promise<ScenarioEvalResult> 
 
     const manifest = parsePlanMarkdown(path.join(tmpDir, "TASK.md"));
     const evidence = collectEvidence(tmpDir, manifest, "main", "HEAD");
+    evidence.test_results = new Map((scenario.passedTests ?? []).map(file => [file, "PASS"]));
     const report = scenario.mockSlmMode
       ? await evaluateAndBuildReportAsync(manifest, evidence, "main", "HEAD", {
           semanticJudge: createMockSlmAdapter(scenario.mockSlmMode),

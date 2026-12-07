@@ -26,41 +26,37 @@ const JUDGMENT_JSON_SCHEMA = {
     confidence: { type: "number" },
     noul_violation_probability: { type: "number" },
     reason: { type: "string" },
+    evidence_file: { type: "string" },
+    evidence_line: { type: "integer", minimum: 1 },
+    evidence_quote: { type: "string" },
   },
   required: ["status", "confidence", "noul_violation_probability", "reason"],
 };
 
-function clamp01(n: number, fallback: number): number {
-  if (typeof n !== "number" || Number.isNaN(n)) return fallback;
-  return Math.max(0, Math.min(1, Number(n.toFixed(3))));
+function isProbability(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
 }
 
 export function parseTypedJudgmentJson(rawText: string): SemanticRuleEvalResponse | null {
-  const trimmed = rawText.trim();
-  const jsonStart = trimmed.indexOf("{");
-  const jsonEnd = trimmed.lastIndexOf("}");
-  if (jsonStart === -1 || jsonEnd === -1 || jsonEnd <= jsonStart) return null;
-
   try {
-    const parsed = JSON.parse(trimmed.slice(jsonStart, jsonEnd + 1)) as Record<string, unknown>;
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
     const status = parsed.status;
     if (status !== "PASS" && status !== "FAIL" && status !== "UNCERTAIN") return null;
 
-    const confidence = clamp01(Number(parsed.confidence), status === "UNCERTAIN" ? 0.5 : 0.8);
-    const noul = clamp01(
-      Number(parsed.noul_violation_probability),
-      status === "PASS" ? 0.1 : status === "FAIL" ? 0.9 : 0.55
-    );
-    const reason =
-      typeof parsed.reason === "string" && parsed.reason.trim().length > 0
-        ? parsed.reason.trim().slice(0, 240)
-        : `Local SLM returned ${status}`;
+    const {confidence, noul_violation_probability: noul, reason} = parsed;
+    if (!isProbability(confidence) || !isProbability(noul) || typeof reason !== "string" || !reason.trim()) return null;
+    const citation = typeof parsed.evidence_file === "string" && typeof parsed.evidence_line === "number" &&
+      Number.isSafeInteger(parsed.evidence_line) && parsed.evidence_line > 0 &&
+      typeof parsed.evidence_quote === "string" && parsed.evidence_quote.trim()
+      ? {file: parsed.evidence_file, line: parsed.evidence_line, quote: parsed.evidence_quote.trim()} : undefined;
+    if (status === "PASS" && !citation) return null;
 
     return {
       status,
       confidence,
       noul_violation_probability: noul,
-      reason,
+      reason: reason.trim().slice(0, 240),
+      citation,
     };
   } catch {
     return null;
@@ -69,16 +65,9 @@ export function parseTypedJudgmentJson(rawText: string): SemanticRuleEvalRespons
 
 function buildJudgmentMessages(
   req: SemanticRuleEvalRequest,
-  maxCodeChars: number
+  visibleFiles: Record<string, string>
 ): Array<{ role: "system" | "user"; content: string }> {
-  const codeChunks: string[] = [];
-  let budget = maxCodeChars;
-  for (const [file, content] of Object.entries(req.relatedFileContents)) {
-    if (budget <= 0) break;
-    const slice = content.slice(0, budget);
-    codeChunks.push(`--- FILE: ${file} ---\n${slice}`);
-    budget -= slice.length;
-  }
+  const codeChunks = Object.entries(visibleFiles).map(([file, code]) => `--- FILE: ${file} ---\n${code}`);
 
   return [
     {
@@ -87,7 +76,7 @@ function buildJudgmentMessages(
         "You are a strict, fast System-1 code verification judge. Do NOT write prose or markdown. " +
         "Return ONLY a JSON object matching: " +
         '{"status":"PASS"|"FAIL"|"UNCERTAIN","confidence":0..1,"noul_violation_probability":0..1,"reason":"short 1-sentence justification"}. ' +
-        "Mark PASS only if the code clearly implements the semantic acceptance criterion; FAIL if violated or omitted; UNCERTAIN if insufficient evidence.",
+        "For PASS include evidence_file, evidence_line (1-based) and evidence_quote (the exact trimmed source line). Mark PASS only if the code clearly implements the semantic acceptance criterion; FAIL if violated or omitted; UNCERTAIN if insufficient evidence.",
     },
     {
       role: "user",
@@ -131,7 +120,14 @@ export class LocalSlmJudgeAdapter implements SemanticJudgeAdapter {
   async evaluateSemanticRule(
     req: SemanticRuleEvalRequest
   ): Promise<SemanticRuleEvalResponse> {
-    const messages = buildJudgmentMessages(req, this.maxCodeChars);
+    const visibleFiles: Record<string, string> = Object.create(null);
+    let remaining = this.maxCodeChars;
+    for (const [file, content] of Object.entries(req.relatedFileContents)) {
+      if (remaining <= 0) break;
+      visibleFiles[file] = content.slice(0, remaining);
+      remaining -= visibleFiles[file].length;
+    }
+    const messages = buildJudgmentMessages(req, visibleFiles);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
 
@@ -196,6 +192,13 @@ export class LocalSlmJudgeAdapter implements SemanticJudgeAdapter {
         };
       }
 
+      if (parsed.status === "PASS") {
+        const cite = parsed.citation!;
+        const sourceLine = visibleFiles[cite.file]?.split(/\r?\n/)[cite.line - 1];
+        if (sourceLine?.trim() !== cite.quote || parsed.confidence < 0.8 || parsed.noul_violation_probability > 0.2) {
+          return { ...parsed, status: "UNCERTAIN", reason: "모델 응답의 신뢰도 또는 인용 근거를 확인할 수 없습니다." };
+        }
+      }
       return parsed;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
