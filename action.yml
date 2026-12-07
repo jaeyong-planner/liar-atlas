@@ -42,8 +42,9 @@ runs:
   using: "composite"
   steps:
     - name: Setup Node.js
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@v7.2.0
       with:
+        package-manager-cache: false
         node-version: "20"
 
     - name: Build the checked-out Action version
@@ -85,7 +86,7 @@ runs:
       continue-on-error: true
       env:
         REPORT_MD: ${{ steps.parse.outputs.report_md }}
-      uses: actions/github-script@v7
+      uses: actions/github-script@v9.0.0
       with:
         github-token: ${{ inputs.github-token }}
         script: |

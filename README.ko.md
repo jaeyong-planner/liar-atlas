@@ -390,7 +390,7 @@ jobs:
   verify-plan-coverage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - uses: jaeyong-planner/liar-atlas@<published-commit-sha>
