@@ -9,12 +9,18 @@
   "scripts": {
     "build": "tsc",
     "check": "node dist/cli.js check",
-    "lint": "node dist/cli.js lint"
+    "lint": "node dist/cli.js lint",
+    "eval:build": "tsc -p tsconfig.eval.json",
+    "eval:accuracy": "npm run eval:build && node dist-eval/eval/accuracy.js",
+    "eval:perf": "npm run eval:build && node dist-eval/eval/perf.js",
+    "eval": "npm run eval:build && node dist-eval/eval/accuracy.js && node dist-eval/eval/perf.js"
   },
   "keywords": ["ai-agent", "verification", "ci", "github-actions", "static-analysis"],
   "license": "MIT",
-  "devDependencies": {
-    "@types/node": "^20.11.0",
+  "dependencies": {
     "typescript": "^5.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0"
   }
 }

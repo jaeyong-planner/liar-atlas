@@ -10,6 +10,19 @@ import {
   WorkflowStage,
 } from "./types";
 
+export function normalizeRepoPath(rawPath: string): string {
+  return rawPath.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function normalizeSymbolSpec(rawSpec: string): string {
+  const trimmed = rawSpec.trim();
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx === -1) return trimmed;
+  const filePart = normalizeRepoPath(trimmed.slice(0, hashIdx));
+  const symPart = trimmed.slice(hashIdx + 1).trim();
+  return `${filePart}#${symPart}`;
+}
+
 export function parsePlanMarkdown(filePath: string): PlanManifest {
   const raw = fs.readFileSync(filePath, "utf-8");
   const lines = raw.split(/\r?\n/);
@@ -29,7 +42,9 @@ export function parsePlanMarkdown(filePath: string): PlanManifest {
   const taskRe = /^###\s+-\s+\[([ xX])\]\s+\[(T-\d+)\]\s+(.+)$/;
   const inlineTagRe = /^-\s+\*\*@(goal|phase|stage|env|artifacts|symbols|tests)\*\*:\s*(.*)$/;
   const acHeaderRe = /^-\s+\*\*Acceptance Criteria.*\*\*:/i;
-  const acItemRe = /^\s*-\s+\[(AC-\d+-\d+)\]\s+\*\*(file_exists|ast_symbol|test_pass|semantic_rule)\*\*:\s*(.+)$/;
+  // Support both `- [AC-001-1] **type**: ...` and `- `[AC-001-1]` **type**: ...` (TASK.example.md style)
+  const acItemRe =
+    /^\s*-\s+`?\[(AC-\d+-\d+)\]`?\s+\*\*(file_exists|ast_symbol|test_pass|semantic_rule)\*\*:\s*(.+)$/;
   const subListRe = /^\s+-\s+`?([^`\n]+)`?/;
 
   const flushTask = () => {
@@ -127,13 +142,13 @@ export function parsePlanMarkdown(filePath: string): PlanManifest {
         );
       } else if (key === "artifacts") {
         currentListKey = "artifacts";
-        if (val) currentTask.expected_artifacts.push(val);
+        if (val) currentTask.expected_artifacts.push(normalizeRepoPath(val));
       } else if (key === "symbols") {
         currentListKey = "symbols";
-        if (val) currentTask.expected_symbols.push(val);
+        if (val) currentTask.expected_symbols.push(normalizeSymbolSpec(val));
       } else if (key === "tests") {
         currentListKey = "tests";
-        if (val) currentTask.expected_tests.push(val);
+        if (val) currentTask.expected_tests.push(normalizeRepoPath(val));
       }
       continue;
     }
@@ -149,10 +164,16 @@ export function parsePlanMarkdown(filePath: string): PlanManifest {
         const type = acMatch[2] as CriterionType;
         const desc = acMatch[3].trim();
         const backtickTarget = desc.match(/`([^`]+)`/);
+        let target = backtickTarget ? backtickTarget[1] : desc;
+        if (type === "file_exists" || type === "test_pass") {
+          target = normalizeRepoPath(target);
+        } else if (type === "ast_symbol") {
+          target = normalizeSymbolSpec(target);
+        }
         const criterion: AcceptanceCriterion = {
           criterion_id: acMatch[1],
           type,
-          target: backtickTarget ? backtickTarget[1] : desc,
+          target,
           description: desc,
           required: true,
         };
@@ -161,13 +182,24 @@ export function parsePlanMarkdown(filePath: string): PlanManifest {
       continue;
     }
 
-    if (currentListKey && (currentListKey === "artifacts" || currentListKey === "symbols" || currentListKey === "tests")) {
+    if (
+      currentListKey &&
+      (currentListKey === "artifacts" ||
+        currentListKey === "symbols" ||
+        currentListKey === "tests")
+    ) {
       const subMatch = line.match(subListRe);
       if (subMatch) {
         const cleaned = subMatch[1].replace(/\s*\(.*?\)\s*$/, "").trim();
-        if (currentListKey === "artifacts") currentTask.expected_artifacts.push(cleaned);
-        if (currentListKey === "symbols") currentTask.expected_symbols.push(cleaned);
-        if (currentListKey === "tests") currentTask.expected_tests.push(cleaned);
+        if (currentListKey === "artifacts") {
+          currentTask.expected_artifacts.push(normalizeRepoPath(cleaned));
+        }
+        if (currentListKey === "symbols") {
+          currentTask.expected_symbols.push(normalizeSymbolSpec(cleaned));
+        }
+        if (currentListKey === "tests") {
+          currentTask.expected_tests.push(normalizeRepoPath(cleaned));
+        }
       }
     }
   }
@@ -196,14 +228,18 @@ export function lintPlanManifest(manifest: PlanManifest): string[] {
 
   for (const task of manifest.tasks) {
     if (task.expected_artifacts.length === 0) {
-      warnings.push(`[WARN] ${task.task_id}: @artifacts가 비어 있어 파일 존재 검증을 수행할 수 없습니다.`);
+      warnings.push(
+        `[WARN] ${task.task_id}: @artifacts가 비어 있어 파일 존재 검증을 수행할 수 없습니다.`
+      );
     }
     if (task.acceptance_criteria.length === 0) {
       warnings.push(`[WARN] ${task.task_id}: Acceptance Criteria가 없습니다.`);
     }
     for (const ac of task.acceptance_criteria) {
       if (vagueWords.some((w) => ac.description.includes(w))) {
-        warnings.push(`[WARN] ${task.task_id} (${ac.criterion_id}): 모호한 완료 조건('${ac.description}')을 구체적 입출력/에러로 수정하세요.`);
+        warnings.push(
+          `[WARN] ${task.task_id} (${ac.criterion_id}): 모호한 완료 조건('${ac.description}')을 구체적 입출력/에러로 수정하세요.`
+        );
       }
     }
   }

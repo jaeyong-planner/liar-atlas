@@ -1,5 +1,7 @@
 node_modules/
 dist/
+dist-eval/
+eval-reports/
 *.log
 .env
 .env.*

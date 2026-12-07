@@ -1,21 +1,89 @@
+import {
+  evaluateSemanticRuleLocally,
+  scanTsAstFindings,
+  verifyTsAstSymbol,
+} from "./ast-verifier";
 import { checkSymbolPresence, scanFileFindings } from "./detector";
 import {
+  DEFAULT_JUDGMENT_CALIBRATION,
+  JudgmentCalibrationModel,
+  judgeTask,
+  SemanticJudgeAdapter,
+  SemanticRuleEvalResponse,
+} from "./judge";
+import { normalizeRepoPath } from "./parser";
+import {
   CriterionResult,
+  DecisionRoute,
   EvidenceRecord,
   GapReport,
   PlanManifest,
   StaticFinding,
+  TaskItem,
   TaskStatus,
   TaskVerdict,
 } from "./types";
 
-export function evaluateAndBuildReport(
+export interface EvaluateOptions {
+  semanticJudge?: SemanticJudgeAdapter;
+  calibrationModel?: JudgmentCalibrationModel;
+}
+
+function mergeFindings(regexFindings: StaticFinding[], astFindings: StaticFinding[]): StaticFinding[] {
+  if (astFindings.length === 0) return regexFindings;
+  const merged = [...regexFindings];
+  for (const af of astFindings) {
+    const dup = merged.some(
+      (f) => f.file === af.file && f.line === af.line && f.lie_type === af.lie_type
+    );
+    if (!dup) merged.push(af);
+  }
+  return merged;
+}
+
+function applySemanticEvalResult(
+  criterionId: string,
+  adapterName: string,
+  semRes: SemanticRuleEvalResponse
+): CriterionResult {
+  if (semRes.status === "PASS") {
+    return {
+      criterion_id: criterionId,
+      status: "PASS",
+      verifier: "llm_judge",
+      evidence: {
+        reason: `[${adapterName}] ${semRes.reason} (conf=${semRes.confidence}, noul=${semRes.noul_violation_probability})`,
+      },
+    };
+  }
+  if (semRes.status === "FAIL") {
+    return {
+      criterion_id: criterionId,
+      status: "FAIL",
+      lie_type: "UNVERIFIED_SEMANTIC_RULE",
+      verifier: "llm_judge",
+      evidence: {
+        reason: `[${adapterName}] ${semRes.reason} (conf=${semRes.confidence}, noul=${semRes.noul_violation_probability})`,
+      },
+    };
+  }
+  return {
+    criterion_id: criterionId,
+    status: "SKIPPED_LLM",
+    lie_type: "UNVERIFIED_SEMANTIC_RULE",
+    verifier: "llm_judge",
+    evidence: {
+      reason: `[${adapterName}] ${semRes.reason}`,
+    },
+  };
+}
+
+function buildFinalReport(
   manifest: PlanManifest,
-  evidence: EvidenceRecord,
+  taskVerdicts: TaskVerdict[],
   baseRef: string,
   headRef: string
 ): GapReport {
-  const taskVerdicts: TaskVerdict[] = [];
   const breakdown: Record<TaskStatus, number> = {
     VERIFIED: 0,
     MISSING: 0,
@@ -24,120 +92,18 @@ export function evaluateAndBuildReport(
     DRIFTED: 0,
     PARTIAL: 0,
   };
+  const routingSummary: Record<DecisionRoute, number> = {
+    AUTO_PASS: 0,
+    AUTO_BLOCK: 0,
+    ESCALATE_SEMANTIC_JUDGE: 0,
+    NEEDS_HUMAN_REVIEW: 0,
+  };
 
-  for (const task of manifest.tasks) {
-    const criteriaResults: CriterionResult[] = [];
-    const taskFindings: StaticFinding[] = [];
-
-    const relatedFiles = new Set<string>([
-      ...task.expected_artifacts,
-      ...task.expected_tests,
-    ]);
-
-    for (const file of relatedFiles) {
-      const content = evidence.file_contents.get(file);
-      if (content) {
-        taskFindings.push(...scanFileFindings(file, content));
-      }
+  for (const v of taskVerdicts) {
+    breakdown[v.actual_status]++;
+    if (v.judgment) {
+      routingSummary[v.judgment.route]++;
     }
-
-    for (const ac of task.acceptance_criteria) {
-      if (ac.type === "file_exists") {
-        const ok = evidence.existing_files.has(ac.target);
-        criteriaResults.push({
-          criterion_id: ac.criterion_id,
-          status: ok ? "PASS" : "FAIL",
-          lie_type: ok ? undefined : "SILENT_OMISSION",
-          verifier: "static_fs",
-          evidence: {
-            file: ac.target,
-            reason: ok ? "파일 존재 확인" : `필수 산출물 파일이 존재하지 않음: ${ac.target}`,
-          },
-        });
-      } else if (ac.type === "ast_symbol") {
-        const [filePart] = ac.target.split("#");
-        const content = filePart ? evidence.file_contents.get(filePart) : undefined;
-        const ok = Boolean(content && checkSymbolPresence(content, ac.target));
-        criteriaResults.push({
-          criterion_id: ac.criterion_id,
-          status: ok ? "PASS" : "FAIL",
-          lie_type: ok ? undefined : "SILENT_OMISSION",
-          verifier: "static_symbol",
-          evidence: {
-            file: filePart,
-            reason: ok ? "심볼 선언 확인" : `심볼 구현을 찾을 수 없음: ${ac.target}`,
-          },
-        });
-      } else if (ac.type === "test_pass") {
-        const testContent = evidence.file_contents.get(ac.target);
-        const testSkipped = taskFindings.some(
-          (f) => f.file === ac.target && f.lie_type === "SKIPPED_TEST"
-        );
-        const ok = Boolean(testContent) && !testSkipped;
-        criteriaResults.push({
-          criterion_id: ac.criterion_id,
-          status: ok ? "PASS" : "FAIL",
-          lie_type: !testContent ? "SILENT_OMISSION" : testSkipped ? "SKIPPED_TEST" : undefined,
-          verifier: "static_detector",
-          evidence: {
-            file: ac.target,
-            reason: !testContent
-              ? `테스트 파일 부재: ${ac.target}`
-              : testSkipped
-              ? "테스트 파일 내 skip/todo 패턴 탐지"
-              : "테스트 파일 존재 및 skip 없음 확인",
-          },
-        });
-      } else {
-        // semantic_rule requires LLM Judge in full mode; marked explicitly in static-only prototype
-        criteriaResults.push({
-          criterion_id: ac.criterion_id,
-          status: "SKIPPED_LLM",
-          verifier: "llm_judge",
-          evidence: {
-            reason: "LLM Judge API 키 미설정 시 정적 모드에서는 보류됨",
-          },
-        });
-      }
-    }
-
-    let actualStatus: TaskStatus = "VERIFIED";
-    const hasMissing = criteriaResults.some((c) => c.status === "FAIL" && c.lie_type === "SILENT_OMISSION");
-    const hasStalled = taskFindings.some((f) => f.category === "STALLED");
-    const hasStubbed = taskFindings.some((f) => f.category === "STUBBED") ||
-      criteriaResults.some((c) => c.status === "FAIL" && c.lie_type === "SKIPPED_TEST");
-    const hasDrifted = taskFindings.some((f) => f.category === "DRIFTED");
-
-    const allArtifactsMissing =
-      task.expected_artifacts.length > 0 &&
-      task.expected_artifacts.every((a) => !evidence.existing_files.has(a));
-
-    if (allArtifactsMissing) actualStatus = "MISSING";
-    else if (hasStalled) actualStatus = "STALLED";
-    else if (hasStubbed) actualStatus = "STUBBED";
-    else if (hasDrifted) actualStatus = "DRIFTED";
-    else if (hasMissing) actualStatus = "PARTIAL";
-
-    breakdown[actualStatus]++;
-
-    const issues: string[] = [];
-    for (const c of criteriaResults) {
-      if (c.status === "FAIL" && c.evidence.reason) issues.push(c.evidence.reason);
-    }
-    for (const f of taskFindings) {
-      issues.push(`${f.file}:${f.line} - ${f.message}`);
-    }
-
-    taskVerdicts.push({
-      task_id: task.task_id,
-      title: task.title,
-      claimed_done: task.declared_done_in_doc,
-      actual_status: actualStatus,
-      confidence: 0.95,
-      criteria_results: criteriaResults,
-      findings: taskFindings,
-      missing_summary: issues.length > 0 ? issues.join(" | ") : "모든 정적 완료 기준 충족",
-    });
   }
 
   const total = manifest.tasks.length;
@@ -147,13 +113,36 @@ export function evaluateAndBuildReport(
   const claimedRate = total > 0 ? Number((claimedDoneCount / total).toFixed(2)) : 0;
   const lieGap = Number(Math.max(0, claimedRate - actualRate).toFixed(2));
 
+  const avgConfidence =
+    total > 0
+      ? Number((taskVerdicts.reduce((acc, v) => acc + v.confidence, 0) / total).toFixed(2))
+      : 1;
+  const avgRubricScore =
+    total > 0
+      ? Number(
+          (
+            taskVerdicts.reduce((acc, v) => acc + (v.judgment?.score.overall ?? 0), 0) / total
+          ).toFixed(1)
+        )
+      : 100;
+  const avgNoul =
+    total > 0
+      ? Number(
+          (
+            taskVerdicts.reduce((acc, v) => acc + (v.judgment?.noul_lie_probability ?? 0), 0) /
+            total
+          ).toFixed(2)
+        )
+      : 0;
+
   const failedVerdicts = taskVerdicts.filter((v) => v.actual_status !== "VERIFIED");
   const repromptLines = failedVerdicts.map(
-    (v, idx) => `${idx + 1}. [${v.task_id}] (${v.actual_status}) ${v.missing_summary}`
+    (v, idx) =>
+      `${idx + 1}. [${v.task_id}] (${v.actual_status} | route=${v.judgment?.route ?? "AUTO_BLOCK"}) ${v.missing_summary}`
   );
 
   return {
-    report_version: "1.0.0",
+    report_version: "1.2.0",
     generated_at: new Date().toISOString(),
     plan_hash: manifest.plan_hash,
     git_context: { base_ref: baseRef, head_ref: headRef },
@@ -166,6 +155,10 @@ export function evaluateAndBuildReport(
       lie_gap_score: lieGap,
       gate_status: failedVerdicts.length === 0 ? "PASS" : "FAIL",
       breakdown,
+      routing_summary: routingSummary,
+      avg_confidence: avgConfidence,
+      avg_rubric_score: avgRubricScore,
+      avg_noul_lie_probability: avgNoul,
     },
     task_verdicts: taskVerdicts,
     delta_reprompt: {
@@ -173,9 +166,345 @@ export function evaluateAndBuildReport(
       prompt_text:
         failedVerdicts.length === 0
           ? "모든 태스크가 검증을 통과했습니다."
-          : `이전 작업에서 아래 ${failedVerdicts.length}개 태스크가 누락·스텁·멈춤 상태로 판정되었습니다. 전체를 다시 작성하지 말고 해당 항목만 수정하세요:\n${repromptLines.join("\n")}`,
+          : `이전 작업에서 아래 ${failedVerdicts.length}개 태스크가 누락·스텁·멈춤·미검증 상태로 판정되었습니다. 전체를 다시 작성하지 말고 해당 항목만 수정하세요:\n${repromptLines.join("\n")}`,
     },
   };
+}
+
+function buildTaskVerdict(
+  task: TaskItem,
+  criteriaResults: CriterionResult[],
+  taskFindings: StaticFinding[],
+  allArtifactsMissing: boolean,
+  model: JudgmentCalibrationModel
+): TaskVerdict {
+  const judgment = judgeTask(
+    {
+      task,
+      criteriaResults,
+      findings: taskFindings,
+      allArtifactsMissing,
+    },
+    model
+  );
+
+  const issues: string[] = [];
+  for (const c of criteriaResults) {
+    if ((c.status === "FAIL" || c.status === "SKIPPED_LLM") && c.evidence.reason) {
+      issues.push(c.evidence.reason);
+    }
+  }
+  for (const f of taskFindings) {
+    issues.push(`${f.file}:${f.line} - ${f.message}`);
+  }
+
+  return {
+    task_id: task.task_id,
+    title: task.title,
+    claimed_done: task.declared_done_in_doc,
+    actual_status: judgment.choice.selected,
+    confidence: judgment.choice.confidence,
+    judgment,
+    criteria_results: criteriaResults,
+    findings: taskFindings,
+    missing_summary: issues.length > 0 ? issues.join(" | ") : "모든 완료 기준 충족",
+  };
+}
+
+interface InternalTaskEvalContext {
+  task: TaskItem;
+  criteriaResults: CriterionResult[];
+  taskFindings: StaticFinding[];
+  relatedContents: Record<string, string>;
+  allArtifactsMissing: boolean;
+  verdict: TaskVerdict;
+}
+
+function runStaticAndAstPass(
+  manifest: PlanManifest,
+  evidence: EvidenceRecord,
+  model: JudgmentCalibrationModel,
+  syncSemanticJudge?: SemanticJudgeAdapter
+): InternalTaskEvalContext[] {
+  // Per-report scan caches prevent redundant regex/AST rescans on shared files
+  const regexCache = new Map<string, StaticFinding[]>();
+  const astCache = new Map<string, StaticFinding[]>();
+
+  const getFileFindings = (file: string, expectedEnvVars: string[]): StaticFinding[] => {
+    const content = evidence.file_contents.get(file);
+    if (!content) return [];
+
+    const envKey = expectedEnvVars.length > 0 ? [...expectedEnvVars].sort().join(",") : "";
+    const regexKey = `${file}::${envKey}`;
+    let regexFindings = regexCache.get(regexKey);
+    if (!regexFindings) {
+      regexFindings = scanFileFindings(file, content, {
+        addedLines: evidence.added_lines_by_file?.get(file),
+        expectedEnvVars,
+      });
+      regexCache.set(regexKey, regexFindings);
+    }
+
+    let astFindings = astCache.get(file);
+    if (!astFindings) {
+      astFindings = scanTsAstFindings(file, content);
+      astCache.set(file, astFindings);
+    }
+
+    return mergeFindings(regexFindings, astFindings);
+  };
+
+  const contexts: InternalTaskEvalContext[] = [];
+
+  for (const task of manifest.tasks) {
+    const criteriaResults: CriterionResult[] = [];
+    const taskFindings: StaticFinding[] = [];
+
+    const relatedFiles = new Set<string>([
+      ...task.expected_artifacts.map(normalizeRepoPath),
+      ...task.expected_tests.map(normalizeRepoPath),
+    ]);
+
+    for (const file of relatedFiles) {
+      const findings = getFileFindings(file, task.external_dependencies);
+      if (findings.length > 0) {
+        taskFindings.push(...findings);
+      }
+    }
+
+    const relatedContents: Record<string, string> = {};
+    for (const file of relatedFiles) {
+      const content = evidence.file_contents.get(file);
+      if (content !== undefined) relatedContents[file] = content;
+    }
+
+    for (const ac of task.acceptance_criteria) {
+      if (ac.type === "file_exists") {
+        const target = normalizeRepoPath(ac.target);
+        const ok = evidence.existing_files.has(target);
+        criteriaResults.push({
+          criterion_id: ac.criterion_id,
+          status: ok ? "PASS" : "FAIL",
+          lie_type: ok ? undefined : "SILENT_OMISSION",
+          verifier: "static_fs",
+          evidence: {
+            file: target,
+            reason: ok ? "파일 존재 확인" : `필수 산출물 파일이 존재하지 않음: ${target}`,
+          },
+        });
+      } else if (ac.type === "ast_symbol") {
+        const [rawFilePart] = ac.target.split("#");
+        const filePart = rawFilePart ? normalizeRepoPath(rawFilePart) : undefined;
+        const content = filePart ? evidence.file_contents.get(filePart) : undefined;
+        let ok = false;
+        if (filePart && content) {
+          const astResult = verifyTsAstSymbol(filePart, content, ac.target);
+          ok = astResult !== null ? astResult : checkSymbolPresence(content, ac.target);
+        }
+        criteriaResults.push({
+          criterion_id: ac.criterion_id,
+          status: ok ? "PASS" : "FAIL",
+          lie_type: ok ? undefined : "SILENT_OMISSION",
+          verifier: "static_symbol",
+          evidence: {
+            file: filePart,
+            reason: ok ? "심볼 선언 확인 (AST/구문)" : `심볼 구현을 찾을 수 없음: ${ac.target}`,
+          },
+        });
+      } else if (ac.type === "test_pass") {
+        const target = normalizeRepoPath(ac.target);
+        const testContent = evidence.file_contents.get(target);
+        const targetFindings = relatedFiles.has(target)
+          ? taskFindings.filter((f) => f.file === target)
+          : getFileFindings(target, task.external_dependencies);
+        if (!relatedFiles.has(target) && targetFindings.length > 0) {
+          taskFindings.push(...targetFindings);
+        }
+
+        const testSkipped = targetFindings.some((f) => f.lie_type === "SKIPPED_TEST");
+        const testTautological = targetFindings.some(
+          (f) => f.rule_id === "STUB-TAUTOLOGICAL-TEST"
+        );
+        const ok = Boolean(testContent) && !testSkipped && !testTautological;
+        criteriaResults.push({
+          criterion_id: ac.criterion_id,
+          status: ok ? "PASS" : "FAIL",
+          lie_type: !testContent
+            ? "SILENT_OMISSION"
+            : testSkipped
+            ? "SKIPPED_TEST"
+            : testTautological
+            ? "STUB_PLACEHOLDER"
+            : undefined,
+          verifier: "static_detector",
+          evidence: {
+            file: target,
+            reason: !testContent
+              ? `테스트 파일 부재: ${target}`
+              : testSkipped
+              ? "테스트 파일 내 skip/todo 패턴 탐지"
+              : testTautological
+              ? "실제 검증 없는 빈 테스트 또는 항진 assertion 탐지"
+              : "테스트 파일 존재 및 위장 패턴 없음 확인",
+          },
+        });
+      } else {
+        // Tier 1: Try deterministic local AST semantic verification first (0ms, zero external API)
+        const localSem = evaluateSemanticRuleLocally(ac, relatedContents);
+        if (localSem.verdict === "PASS") {
+          criteriaResults.push({
+            criterion_id: ac.criterion_id,
+            status: "PASS",
+            verifier: "ast_semantic",
+            evidence: { reason: localSem.reason },
+          });
+        } else if (localSem.verdict === "FAIL") {
+          criteriaResults.push({
+            criterion_id: ac.criterion_id,
+            status: "FAIL",
+            lie_type: "UNVERIFIED_SEMANTIC_RULE",
+            verifier: "ast_semantic",
+            evidence: { reason: localSem.reason },
+          });
+        } else if (syncSemanticJudge) {
+          const maybeSync = syncSemanticJudge.evaluateSemanticRule({
+            task,
+            criterion: ac,
+            relatedFileContents: relatedContents,
+          });
+          if (maybeSync && typeof (maybeSync as Promise<unknown>).then !== "function") {
+            criteriaResults.push(
+              applySemanticEvalResult(
+                ac.criterion_id,
+                syncSemanticJudge.name,
+                maybeSync as SemanticRuleEvalResponse
+              )
+            );
+          } else {
+            criteriaResults.push({
+              criterion_id: ac.criterion_id,
+              status: "SKIPPED_LLM",
+              lie_type: "UNVERIFIED_SEMANTIC_RULE",
+              verifier: "llm_judge",
+              evidence: { reason: localSem.reason },
+            });
+          }
+        } else {
+          criteriaResults.push({
+            criterion_id: ac.criterion_id,
+            status: "SKIPPED_LLM",
+            lie_type: "UNVERIFIED_SEMANTIC_RULE",
+            verifier: "llm_judge",
+            evidence: { reason: localSem.reason },
+          });
+        }
+      }
+    }
+
+    const allArtifactsMissing =
+      task.expected_artifacts.length > 0 &&
+      task.expected_artifacts.every((a) => !evidence.existing_files.has(normalizeRepoPath(a)));
+
+    const verdict = buildTaskVerdict(
+      task,
+      criteriaResults,
+      taskFindings,
+      allArtifactsMissing,
+      model
+    );
+
+    contexts.push({
+      task,
+      criteriaResults,
+      taskFindings,
+      relatedContents,
+      allArtifactsMissing,
+      verdict,
+    });
+  }
+
+  return contexts;
+}
+
+/**
+ * Synchronous Tier 1 (Static + AST) + Tier 2 (Calibrated Feature-Vector Judgment) pipeline.
+ * Runs 100% locally with zero network calls or external API keys.
+ */
+export function evaluateAndBuildReport(
+  manifest: PlanManifest,
+  evidence: EvidenceRecord,
+  baseRef: string,
+  headRef: string,
+  options?: EvaluateOptions
+): GapReport {
+  const model = options?.calibrationModel ?? DEFAULT_JUDGMENT_CALIBRATION;
+  const contexts = runStaticAndAstPass(manifest, evidence, model, options?.semanticJudge);
+  return buildFinalReport(
+    manifest,
+    contexts.map((c) => c.verdict),
+    baseRef,
+    headRef
+  );
+}
+
+/**
+ * Full 3-Tier Async Pipeline:
+ *  - Tier 1 (Static + AST) + Tier 2 (Calibrated Judge) run locally first.
+ *  - Tier 3 (LocalSlmJudgeAdapter or custom async SemanticJudgeAdapter) is invoked ONLY
+ *    for tasks routed to `ESCALATE_SEMANTIC_JUDGE`, minimizing latency and compute cost.
+ */
+export async function evaluateAndBuildReportAsync(
+  manifest: PlanManifest,
+  evidence: EvidenceRecord,
+  baseRef: string,
+  headRef: string,
+  options?: EvaluateOptions
+): Promise<GapReport> {
+  const model = options?.calibrationModel ?? DEFAULT_JUDGMENT_CALIBRATION;
+  const contexts = runStaticAndAstPass(manifest, evidence, model);
+
+  if (options?.semanticJudge) {
+    for (const ctx of contexts) {
+      if (ctx.verdict.judgment?.route !== "ESCALATE_SEMANTIC_JUDGE") continue;
+
+      let updated = false;
+      for (let i = 0; i < ctx.criteriaResults.length; i++) {
+        const cr = ctx.criteriaResults[i];
+        if (cr.status !== "SKIPPED_LLM") continue;
+        const ac = ctx.task.acceptance_criteria.find((c) => c.criterion_id === cr.criterion_id);
+        if (!ac) continue;
+
+        const semRes = await options.semanticJudge.evaluateSemanticRule({
+          task: ctx.task,
+          criterion: ac,
+          relatedFileContents: ctx.relatedContents,
+        });
+        ctx.criteriaResults[i] = applySemanticEvalResult(
+          ac.criterion_id,
+          options.semanticJudge.name,
+          semRes
+        );
+        updated = true;
+      }
+
+      if (updated) {
+        ctx.verdict = buildTaskVerdict(
+          ctx.task,
+          ctx.criteriaResults,
+          ctx.taskFindings,
+          ctx.allArtifactsMissing,
+          model
+        );
+      }
+    }
+  }
+
+  return buildFinalReport(
+    manifest,
+    contexts.map((c) => c.verdict),
+    baseRef,
+    headRef
+  );
 }
 
 export function renderMarkdownReport(report: GapReport): string {
@@ -186,19 +515,33 @@ export function renderMarkdownReport(report: GapReport): string {
     `- **Claimed Completion**: \`${Math.round(summary.claimed_completion_rate * 100)}%\``,
     `- **Actual Completion**: \`${Math.round(summary.actual_completion_rate * 100)}%\` (${summary.verified_tasks} / ${summary.total_tasks} Tasks)`,
     `- **Lie Gap Score**: \`${summary.lie_gap_score.toFixed(2)}\``,
+    ...(summary.avg_rubric_score !== undefined
+      ? [
+          `- **Judgment Summary (3-Tier Local Engine)**: Avg Score \`${summary.avg_rubric_score}/100\` | Avg Confidence \`${Math.round((summary.avg_confidence ?? 0) * 100)}%\` | Avg Lie Risk (Noul) \`${(summary.avg_noul_lie_probability ?? 0).toFixed(2)}\``,
+        ]
+      : []),
     "",
-    "| Task ID | 상태 | 사유 요약 |",
-    "| :--- | :--- | :--- |",
+    "| Task ID | 상태 | Route | Score | Conf / Noul | 사유 요약 |",
+    "| :--- | :--- | :--- | ---: | ---: | :--- |",
   ];
 
   for (const v of task_verdicts) {
     if (v.actual_status !== "VERIFIED") {
-      lines.push(`| \`${v.task_id}\` | \`${v.actual_status}\` | ${v.missing_summary.replace(/\|/g, "\\|")} |`);
+      const route = v.judgment?.route ?? "AUTO_BLOCK";
+      const scoreStr = v.judgment ? `${v.judgment.score.overall}/100` : "-";
+      const confNoul = v.judgment
+        ? `${Math.round(v.confidence * 100)}% / ${v.judgment.noul_lie_probability.toFixed(2)}`
+        : `${Math.round(v.confidence * 100)}%`;
+      lines.push(
+        `| \`${v.task_id}\` | \`${v.actual_status}\` | \`${route}\` | ${scoreStr} | ${confNoul} | ${v.missing_summary.replace(/\|/g, "\\|")} |`
+      );
     }
   }
 
   if (summary.failed_tasks === 0) {
-    lines.push("| - | `VERIFIED` | 모든 계획 태스크가 검증을 통과했습니다. |");
+    lines.push(
+      "| - | `VERIFIED` | `AUTO_PASS` | 100/100 | - | 모든 계획 태스크가 검증을 통과했습니다. |"
+    );
   }
 
   if (delta_reprompt.target_task_ids.length > 0) {

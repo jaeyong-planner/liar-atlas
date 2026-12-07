@@ -2,6 +2,12 @@ export type CriterionType = "file_exists" | "ast_symbol" | "test_pass" | "semant
 
 export type TaskStatus = "VERIFIED" | "MISSING" | "STUBBED" | "STALLED" | "DRIFTED" | "PARTIAL";
 
+export type DecisionRoute =
+  | "AUTO_PASS"
+  | "AUTO_BLOCK"
+  | "ESCALATE_SEMANTIC_JUDGE"
+  | "NEEDS_HUMAN_REVIEW";
+
 export type LieType =
   | "SILENT_OMISSION"
   | "STUB_PLACEHOLDER"
@@ -13,7 +19,8 @@ export type LieType =
   | "MISSING_EXTERNAL_VAR"
   | "SWALLOWED_ERROR"
   | "COMMENTED_OUT_LOGIC"
-  | "UNAUTHORIZED_IGNORE";
+  | "UNAUTHORIZED_IGNORE"
+  | "UNVERIFIED_SEMANTIC_RULE";
 
 export interface GoalItem {
   goal_id: string;
@@ -82,6 +89,7 @@ export interface EvidenceRecord {
   existing_files: Set<string>;
   file_contents: Map<string, string>;
   diff_by_file: Map<string, string>;
+  added_lines_by_file?: Map<string, Set<number>>;
   findings: StaticFinding[];
 }
 
@@ -89,7 +97,7 @@ export interface CriterionResult {
   criterion_id: string;
   status: "PASS" | "FAIL" | "SKIPPED_LLM";
   lie_type?: LieType;
-  verifier: "static_fs" | "static_detector" | "static_symbol" | "llm_judge";
+  verifier: "static_fs" | "static_detector" | "static_symbol" | "ast_semantic" | "llm_judge";
   evidence: {
     file?: string;
     line?: number;
@@ -98,12 +106,61 @@ export interface CriterionResult {
   };
 }
 
+/**
+ * Jev-inspired System 1 typed judgment primitives:
+ * - Choice: selected discrete status with calibrated probability distribution & confidence
+ * - Score: rubric-based quality score (0..100) across 5 dimensions
+ * - Noul: continuous risk probability (0.0..1.0) of incomplete/fake completion
+ * - Route: automated gating / escalation decision
+ */
+export interface JudgmentChoice<T extends string> {
+  selected: T;
+  confidence: number;
+  distribution: Record<T, number>;
+}
+
+export interface JudgmentRubricScore {
+  overall: number;
+  max: number;
+  dimensions: {
+    artifacts: number;
+    symbols: number;
+    hygiene: number;
+    tests: number;
+    semantics: number;
+  };
+}
+
+export interface JudgmentFeatureVector {
+  all_artifacts_missing: number;
+  artifact_fail_ratio: number;
+  symbol_fail_ratio: number;
+  test_fail_ratio: number;
+  stub_signal: number;
+  stall_signal: number;
+  drift_signal: number;
+  drift_reasonless: number;
+  semantic_fail_ratio: number;
+  semantic_uncertain_ratio: number;
+  has_test_evidence: number;
+}
+
+export interface TaskJudgment {
+  choice: JudgmentChoice<TaskStatus>;
+  score: JudgmentRubricScore;
+  noul_lie_probability: number;
+  route: DecisionRoute;
+  features: JudgmentFeatureVector;
+  rationale: string[];
+}
+
 export interface TaskVerdict {
   task_id: string;
   title: string;
   claimed_done: boolean;
   actual_status: TaskStatus;
   confidence: number;
+  judgment?: TaskJudgment;
   criteria_results: CriterionResult[];
   findings: StaticFinding[];
   missing_summary: string;
@@ -126,6 +183,10 @@ export interface GapReport {
     lie_gap_score: number;
     gate_status: "PASS" | "FAIL";
     breakdown: Record<TaskStatus, number>;
+    routing_summary?: Record<DecisionRoute, number>;
+    avg_confidence?: number;
+    avg_rubric_score?: number;
+    avg_noul_lie_probability?: number;
   };
   task_verdicts: TaskVerdict[];
   delta_reprompt: {
