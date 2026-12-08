@@ -436,6 +436,14 @@ liar-atlas/
 └── package.json
 ```
 
+---
+
+## Feedback
+
+If LiarAtlas helped you catch an AI's fake completion, stub, or skipped task before merge, please give the repository a GitHub Star ⭐. Know an open-source project we could learn from? Send me its link and the feature worth trying. I’d also love to hear what you changed for your own workflow, or any false positives / missed cases you ran into. Feel free to reach out anytime: [good1621@gmail.com](mailto:good1621@gmail.com)
+
+---
+
 ## License
 
 [MIT](LICENSE) © 2026 [jaeyong-planner](https://github.com/jaeyong-planner)

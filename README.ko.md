@@ -436,6 +436,14 @@ liar-atlas/
 └── package.json
 ```
 
+---
+
+## 의견과 추천
+
+LiarAtlas 덕분에 머지 전에 AI의 거짓 완료나 스텁·누락된 작업을 잡아냈다면 저장소에 GitHub Star ⭐를 부탁드립니다. 참고할 만한 오픈소스가 있다면 링크와 함께 어떤 기능을 써 보면 좋을지 추천해 주세요. 내 작업 흐름에 맞게 바꿔 쓴 경험이나 오탐·미탐이 발생한 사례도 환영합니다. 언제든 편하게 연락 주세요. [good1621@gmail.com](mailto:good1621@gmail.com)
+
+---
+
 ## License
 
 [MIT](LICENSE) © 2026 [jaeyong-planner](https://github.com/jaeyong-planner)
