@@ -8,11 +8,25 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: ["20", "22"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          node-version: "20"
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
       - run: npm ci --ignore-scripts
-      - run: npm run build
+      - name: Pack from a clean checkout and exercise the installed CLI
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP"
+          bundle="liar-atlas-$(node -p "require('./package.json').version").tgz"
+          cd "$RUNNER_TEMP"
+          mkdir consumer
+          cd consumer
+          npm install --ignore-scripts --no-audit --no-fund "../$bundle"
+          ./node_modules/.bin/liar-atlas lint --plan node_modules/liar-atlas/TASK.example.md
       - run: npm test

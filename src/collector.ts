@@ -1,7 +1,7 @@
 import { execFileSync } from "child_process";
 import * as path from "path";
 import { readTestResults } from "./test-results";
-import { assertValidPlan, comparePlanScope, normalizeRepoPath, parsePlanText } from "./parser";
+import { assertValidPlan, comparePlanScope, normalizeRepoPath, parsePlanText, taskEvidenceTargets } from "./parser";
 import { EvidenceRecord, PlanManifest } from "./types";
 
 const MAX_UNREFERENCED_FILE_BYTES = 1024 * 1024; // 1 MB cap for non-plan files
@@ -143,20 +143,7 @@ function collectAtCommits(repoRoot: string, manifest: PlanManifest, baseSha: str
   // 3. Collect all plan-referenced files + changed files
   const planReferenced = new Set<string>();
   for (const task of manifest.tasks) {
-    for (const art of task.expected_artifacts) {
-      planReferenced.add(normalizeRepoPath(art));
-    }
-    for (const testPath of task.expected_tests) {
-      planReferenced.add(normalizeRepoPath(testPath));
-    }
-    for (const ac of task.acceptance_criteria) {
-      if (ac.type === "file_exists" || ac.type === "test_pass") {
-        planReferenced.add(normalizeRepoPath(ac.target));
-      } else if (ac.type === "ast_symbol") {
-        const [filePart] = ac.target.split("#");
-        if (filePart) planReferenced.add(normalizeRepoPath(filePart));
-      }
-    }
+    for (const file of taskEvidenceTargets(task).files) planReferenced.add(file);
   }
 
   const candidatePaths = new Set<string>([...planReferenced, ...changed_files]);

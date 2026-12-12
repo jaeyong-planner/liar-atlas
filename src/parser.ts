@@ -23,6 +23,34 @@ function normalizeSymbolSpec(rawSpec: string): string {
   return `${filePart}#${symPart}`;
 }
 
+function symbolTarget(spec: string): { file: string; name: string } | undefined {
+  const hash = spec.indexOf("#");
+  if (hash < 1) return undefined;
+  const file = normalizeRepoPath(spec.slice(0, hash));
+  const name = spec.slice(hash + 1).split("(", 1)[0].trim();
+  return file && name && !name.includes("#") ? { file, name } : undefined;
+}
+
+/** Collection and static checks must cover the same files, including explicit criteria. */
+export function taskEvidenceTargets(task: TaskItem) {
+  const wholeFiles = new Set([...task.expected_artifacts, ...task.expected_tests].map(normalizeRepoPath));
+  const files = new Set(wholeFiles);
+  const symbols = new Set<string>();
+  for (const ac of task.acceptance_criteria) {
+    if (ac.type === "file_exists" || ac.type === "test_pass") {
+      wholeFiles.add(normalizeRepoPath(ac.target));
+      files.add(normalizeRepoPath(ac.target));
+    } else if (ac.type === "ast_symbol") {
+      const target = symbolTarget(ac.target);
+      if (target) {
+        files.add(target.file);
+        symbols.add(`${target.file}#${target.name}`);
+      }
+    }
+  }
+  return { files, wholeFiles, symbols: [...symbols] };
+}
+
 export function parsePlanMarkdown(filePath: string): PlanManifest {
   const raw = fs.readFileSync(filePath, "utf-8");
   return parsePlanText(filePath, raw);
@@ -264,6 +292,9 @@ export function lintPlanManifest(manifest: PlanManifest): string[] {
       warnings.push(`[ERROR] ${task.task_id}: Acceptance Criteria가 없습니다.`);
     }
     for (const ac of task.acceptance_criteria) {
+      if (ac.type === "ast_symbol" && !symbolTarget(ac.target)) {
+        warnings.push(`[ERROR] ${task.task_id} (${ac.criterion_id}): expected file#symbol, got "${ac.target}".`);
+      }
       if (vagueWords.some((w) => ac.description.includes(w))) {
         warnings.push(
           `[WARN] ${task.task_id} (${ac.criterion_id}): 모호한 완료 조건('${ac.description}')을 구체적 입출력/에러로 수정하세요.`

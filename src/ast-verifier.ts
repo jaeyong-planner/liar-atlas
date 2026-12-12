@@ -1,5 +1,5 @@
 import * as ts from "typescript";
-import { isTestFile } from "./detector";
+import { isTestFile, scanFileFindings, ScanFileOptions } from "./detector";
 import { AcceptanceCriterion, StaticFinding } from "./types";
 
 const TS_JS_EXT_RE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i;
@@ -136,10 +136,19 @@ function hasIgnoreLine(lines: string[], lineNum: number): boolean {
   return re.test(prev) || re.test(curr);
 }
 
-/**
- * Tier 1 AST Symbol Verification for TS/JS files.
- * Returns null if file is not TS/JS (caller falls back to regex symbol check).
- */
+function declarationName(node: ts.Node): string | undefined {
+  if (ts.isFunctionDeclaration(node) && node.body) return node.name?.text;
+  if (ts.isClassDeclaration(node)) return node.name?.text;
+  if ((ts.isMethodDeclaration(node) && node.body) ||
+      (ts.isVariableDeclaration(node) && node.initializer) ||
+      (ts.isPropertyAssignment(node) &&
+       (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)))) {
+    if (ts.isIdentifier(node.name)) return node.name.text;
+  }
+  return undefined;
+}
+
+/** Return null for non-TS/JS sources so callers can use the fallback verifier. */
 export function verifyTsAstSymbol(
   filePath: string,
   content: string,
@@ -150,50 +159,11 @@ export function verifyTsAstSymbol(
 
   const symbolPart = symbolSpec.includes("#") ? symbolSpec.split("#")[1] : symbolSpec;
   const symbolName = symbolPart.replace(/\(.*$/, "").trim();
-  if (!symbolName) return true;
+  if (!symbolName) return false;
 
-  let found = false;
-  const visit = (node: ts.Node) => {
-    if (found) return;
-    if (ts.isFunctionDeclaration(node) && node.name?.text === symbolName && node.body) {
-      found = true;
-      return;
-    }
-    if (ts.isClassDeclaration(node) && node.name?.text === symbolName) {
-      found = true;
-      return;
-    }
-    if (
-      ts.isMethodDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.name.text === symbolName &&
-      node.body
-    ) {
-      found = true;
-      return;
-    }
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.name.text === symbolName &&
-      node.initializer
-    ) {
-      found = true;
-      return;
-    }
-    if (
-      ts.isPropertyAssignment(node) &&
-      ts.isIdentifier(node.name) &&
-      node.name.text === symbolName &&
-      (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))
-    ) {
-      found = true;
-      return;
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sf);
-  return found;
+  const visit = (node: ts.Node): boolean | undefined =>
+    declarationName(node) === symbolName ? true : ts.forEachChild(node, visit);
+  return visit(sf) === true;
 }
 
 /**
@@ -204,7 +174,11 @@ export function verifyTsAstSymbol(
  *  - Unused-parameter constant-return stubs (`function verify(a, b) { return true; }`)
  *  - Empty or tautological test cases
  */
-export function scanTsAstFindings(filePath: string, content: string): StaticFinding[] {
+export function scanTsAstFindings(
+  filePath: string,
+  content: string,
+  scope?: { names: ReadonlySet<string>; options: ScanFileOptions }
+): StaticFinding[] {
   const sf = parseTsAst(filePath, content);
   if (!sf) return [];
 
@@ -332,7 +306,30 @@ export function scanTsAstFindings(filePath: string, content: string): StaticFind
     ts.forEachChild(node, visit);
   };
 
-  visit(sf);
+  if (scope) {
+    const select = (node: ts.Node) => {
+      const name = declarationName(node);
+      if (!name || !scope.names.has(name)) {
+        ts.forEachChild(node, select);
+        return;
+      }
+      // Scan just this declaration. Keep original line numbers for diff-aware rules.
+      // The first variable owns the leading comments on its const/let statement.
+      // getFullText alone also includes a previous declaration's trailing comment.
+      const owner = ts.isVariableDeclaration(node) && ts.isVariableDeclarationList(node.parent) &&
+        node.parent.declarations[0] === node && ts.isVariableStatement(node.parent.parent)
+        ? node.parent.parent : node;
+      const comments = ts.getLeadingCommentRanges(sf.text, owner.getFullStart());
+      const start = comments?.[0]?.pos ?? owner.getStart(sf);
+      const offset = getLineNumber(sf, start) - 1;
+      const selected = scanFileFindings(filePath, sf.text.slice(start, node.end), { ...scope.options, offset });
+      selected.forEach(pushUnique);
+      visit(node);
+    };
+    select(sf);
+  } else {
+    visit(sf);
+  }
   return findings;
 }
 

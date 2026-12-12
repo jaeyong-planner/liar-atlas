@@ -3,7 +3,8 @@ import {
   scanTsAstFindings,
   verifyTsAstSymbol,
 } from "./ast-verifier";
-import { checkSymbolPresence, scanFileFindings } from "./detector";
+import { checkSymbolPresence, scanFileFindings, scanPythonSymbols } from "./detector";
+import { scanGoSymbols } from "./go-symbols";
 import {
   DEFAULT_JUDGMENT_CALIBRATION,
   JudgmentCalibrationModel,
@@ -11,7 +12,7 @@ import {
   SemanticJudgeAdapter,
   SemanticRuleEvalResponse,
 } from "./judge";
-import { normalizeRepoPath, assertValidPlan } from "./parser";
+import { normalizeRepoPath, assertValidPlan, taskEvidenceTargets } from "./parser";
 import {
   CriterionResult,
   DecisionRoute,
@@ -240,18 +241,25 @@ function runStaticAndAstPass(
   const regexCache = new Map<string, StaticFinding[]>();
   const astCache = new Map<string, StaticFinding[]>();
 
-  const getFileFindings = (file: string, expectedEnvVars: string[]): StaticFinding[] => {
+  const getFileFindings = (file: string, expectedEnvVars: string[], names?: Set<string>): StaticFinding[] => {
     const content = evidence.file_contents.get(file);
     if (!content) return [];
+
+    const options = {
+      addedLines: evidence.added_lines_by_file?.get(file) ?? (changed.has(file) ? undefined : new Set<number>()),
+      expectedEnvVars,
+    };
+    if (names) {
+      if (/\.py$/i.test(file)) return scanPythonSymbols(file, content, names, options);
+      if (/\.go$/i.test(file)) return scanGoSymbols(file, content, names, options);
+      return scanTsAstFindings(file, content, { names, options });
+    }
 
     const envKey = expectedEnvVars.length > 0 ? [...expectedEnvVars].sort().join(",") : "";
     const regexKey = `${file}::${envKey}`;
     let regexFindings = regexCache.get(regexKey);
     if (!regexFindings) {
-      regexFindings = scanFileFindings(file, content, {
-        addedLines: evidence.added_lines_by_file?.get(file) ?? (changed.has(file) ? undefined : new Set()),
-        expectedEnvVars,
-      });
+      regexFindings = scanFileFindings(file, content, options);
       regexCache.set(regexKey, regexFindings);
     }
 
@@ -270,13 +278,18 @@ function runStaticAndAstPass(
     const criteriaResults: CriterionResult[] = [];
     const taskFindings: StaticFinding[] = [];
 
-    const relatedFiles = new Set<string>([
-      ...task.expected_artifacts.map(normalizeRepoPath),
-      ...task.expected_tests.map(normalizeRepoPath),
-    ]);
+    const { files: relatedFiles, wholeFiles, symbols } = taskEvidenceTargets(task);
 
     for (const file of relatedFiles) {
-      const findings = getFileFindings(file, task.external_dependencies);
+      // A file_exists-only reference may contain illustrative code. Explicit
+      // artifacts and tests retain all their usual checks, including ignore markers.
+      if (/\.(?:md|markdown|txt|rst|adoc)$/i.test(file) &&
+          !task.expected_artifacts.includes(file) && !task.expected_tests.includes(file) &&
+          !task.acceptance_criteria.some(ac => ac.type === "test_pass" && ac.target === file)) continue;
+      const names = wholeFiles.has(file) ? undefined : new Set(
+        symbols.filter(s => s.startsWith(file + "#")).map(s => s.slice(file.length + 1))
+      );
+      const findings = getFileFindings(file, task.external_dependencies, names);
       if (findings.length > 0) {
         taskFindings.push(...findings);
       }
@@ -324,12 +337,7 @@ function runStaticAndAstPass(
       } else if (ac.type === "test_pass") {
         const target = normalizeRepoPath(ac.target);
         const testContent = evidence.file_contents.get(target);
-        const targetFindings = relatedFiles.has(target)
-          ? taskFindings.filter((f) => f.file === target)
-          : getFileFindings(target, task.external_dependencies);
-        if (!relatedFiles.has(target) && targetFindings.length > 0) {
-          taskFindings.push(...targetFindings);
-        }
+        const targetFindings = taskFindings.filter((f) => f.file === target);
 
         const testSkipped = targetFindings.some((f) => f.lie_type === "SKIPPED_TEST");
         const testTautological = targetFindings.some(
@@ -362,7 +370,7 @@ function runStaticAndAstPass(
         });
       } else {
         // Tier 1: Try deterministic local AST semantic verification first (0ms, zero external API)
-        const localSem = evaluateSemanticRuleLocally(ac, relatedContents, task.expected_symbols);
+        const localSem = evaluateSemanticRuleLocally(ac, relatedContents, symbols);
         if (localSem.verdict === "PASS") {
           criteriaResults.push({
             criterion_id: ac.criterion_id,

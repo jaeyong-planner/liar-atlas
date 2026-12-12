@@ -3,6 +3,26 @@ import { LieType, StaticFinding } from "./types";
 export interface ScanFileOptions {
   addedLines?: Set<number>;
   expectedEnvVars?: string[];
+  offset?: number;
+}
+
+/** Keep findings in a Python symbol-only task within the requested def/class suites. */
+export function scanPythonSymbols(file: string, content: string, names: Set<string>, options: ScanFileOptions) {
+  const lines = content.split(/\r?\n/);
+  const findings: StaticFinding[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const declaration = lines[i].match(/^(\s*)(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)\b/);
+    if (!declaration || !names.has(declaration[2])) continue;
+    let end = i + 1;
+    while (end < lines.length && (
+      !lines[end].trim() || lines[end].search(/\S/) > declaration[1].length ||
+      /^\s*\)/.test(lines[end])
+    )) end++;
+    const offset = i > 0 && IGNORE_MARKER_RE.test(lines[i - 1]) ? i - 1 : i;
+    findings.push(...scanFileFindings(file, lines.slice(offset, end).join("\n"), { ...options, offset }));
+    i = end - 1;
+  }
+  return findings;
 }
 
 interface RuleDefinition {
@@ -88,7 +108,33 @@ const SINGLE_LINE_EMPTY_ARROW_RE =
   /\b(?:const|let)\s+[A-Za-z_$][\w$]*\s*=\s*(?:async\s*)?\([^)\n]{0,160}\)\s*(?::\s*[^=\n]{0,80})?=>\s*\{\s*\}/;
 const MULTILINE_FN_OPEN_RE =
   /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+[A-Za-z_$][\w$]*\s*(?:<[^>\n]{0,80}>)?\s*\([^)\n]{0,160}\)\s*(?::\s*[^{\n]{0,80})?\{\s*(?:\/\/.*)?$/;
-const PYTHON_DEF_RE = /^\s*(?:async\s+)?def\s+[A-Za-z_]\w*\s*\([^)\n]{0,160}\)\s*(?:->\s*[^:\n]{0,80})?:\s*(?:#.*)?$/;
+const PYTHON_DEF_START_RE = /^(\s*)(?:async\s+)?def\s+[A-Za-z_]\w*\s*\(/;
+const PYTHON_DEF_END_RE = /\)\s*(?:->\s*[^:\n]{0,160})?:\s*(?:(pass|\.\.\.)\s*;?\s*)?(?:#.*)?$/;
+
+/** Match inline and multiline Python placeholders without scanning the next function. */
+function pythonPlaceholder(lines: string[], start: number): string | undefined {
+  const header = lines[start].match(PYTHON_DEF_START_RE);
+  if (!header) return;
+  const indent = header[1].length;
+  for (let i = start; i < Math.min(lines.length, start + 32); i++) {
+    const text = lines[i].trim();
+    if (!text || text.startsWith("#")) continue;
+    if (i > start && lines[i].search(/\S/) <= indent && !text.startsWith(")")) return;
+    const end = text.match(PYTHON_DEF_END_RE);
+    if (!end) {
+      if (/\)\s*(?:->[^:]{1,160})?:/.test(text)) return;
+      continue;
+    }
+    if (end[1]) return end[1];
+    for (let j = i + 1; j < Math.min(lines.length, i + 10); j++) {
+      const body = lines[j].trim();
+      if (!body || body.startsWith("#")) continue;
+      if (lines[j].search(/\S/) <= indent) return;
+      return body.match(/^(pass|\.\.\.)\s*;?\s*(?:#.*)?$/)?.[1];
+    }
+    return;
+  }
+}
 
 const MULTILINE_CATCH_OPEN_RE = /catch\s*(?:\([^)\n]{0,80}\))?\s*\{\s*(?:\/\/.*)?$/;
 const PYTHON_EXCEPT_OPEN_RE = /^\s*except(?:\s+[A-Za-z0-9_,\s]{1,80})?:\s*(?:#.*)?$/;
@@ -187,7 +233,7 @@ export function scanFileFindings(
     // 3. Diff-aware DRIFT-UNAUTHORIZED-IGNORE
     if (IGNORE_MARKER_RE.test(line)) {
       const hasReason = IGNORE_WITH_REASON_RE.test(line);
-      const isNewInPr = !addedLines || addedLines.has(lineNum);
+      const isNewInPr = !addedLines || addedLines.has(lineNum + (options?.offset ?? 0));
       if (!hasReason || isNewInPr) {
         findings.push({
           rule_id: "DRIFT-UNAUTHORIZED-IGNORE",
@@ -232,23 +278,17 @@ export function scanFileFindings(
           }
           if (!COMMENT_ONLY_LINE_RE.test(lines[j])) break;
         }
-      } else if (PYTHON_DEF_RE.test(line)) {
-        for (let j = i + 1; j < Math.min(lines.length, i + 10); j++) {
-          const trimmed = lines[j].trim();
-          if (trimmed === "" || trimmed.startsWith("#")) continue;
-          if (/^(pass|\.\.\.)(\s*#.*)?$/.test(trimmed)) {
-            findings.push({
-              rule_id: "STUB-EMPTY-FUNCTION",
-              category: "STUBBED",
-              lie_type: "EMPTY_FUNCTION",
-              file: filePath,
-              line: lineNum,
-              snippet: `${line.trim()} / ${trimmed}`.slice(0, 140),
-              message: "Python 함수 본문이 pass/... 스텁으로만 작성되어 있습니다.",
-            });
-          }
-          break;
-        }
+      } else {
+        const placeholder = pythonPlaceholder(lines, i);
+        if (placeholder) findings.push({
+          rule_id: "STUB-EMPTY-FUNCTION",
+          category: "STUBBED",
+          lie_type: "EMPTY_FUNCTION",
+          file: filePath,
+          line: lineNum,
+          snippet: `${line.trim()} / ${placeholder}`.slice(0, 140),
+          message: "Python 함수 본문에 pass/... 스텁이 감지되었습니다.",
+        });
       }
     }
 
@@ -317,6 +357,9 @@ export function scanFileFindings(
     }
   }
 
+  if (options?.offset) {
+    for (const finding of findings) finding.line += options.offset;
+  }
   return findings;
 }
 
@@ -337,7 +380,7 @@ function stripCommentsForSymbolScan(content: string): string {
 export function checkSymbolPresence(content: string, symbolSpec: string): boolean {
   const symbolPart = symbolSpec.includes("#") ? symbolSpec.split("#")[1] : symbolSpec;
   const symbolName = symbolPart.replace(/\(.*$/, "").trim();
-  if (!symbolName) return true;
+  if (!symbolName) return false;
 
   const stripped = stripCommentsForSymbolScan(content);
   const escaped = symbolName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
