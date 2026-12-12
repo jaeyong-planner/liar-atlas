@@ -6,6 +6,8 @@
 
 [English](README.md) | **한국어**
 
+**원개발자** · [jaeyong-planner](https://github.com/jaeyong-planner)
+
 > **AI가 "100% 다 했습니다"라고 말할 때, 정말 다 했는지 증거로 따져 묻는 독립 검증 하네스**
 
 ROADMAP, 워크플로우, GOAL, TASK를 아무리 꼼꼼하게 적어 줘도 AI 엔진으로 작업하다 보면 컨텍스트가 길어지거나, 외부 변수·판단이 필요한 구간을 만나 **조용히 일부를 건너뛰거나 임시 코드(Mock/TODO)로 때우고 완료를 선언**하는 일이 반복됩니다.
