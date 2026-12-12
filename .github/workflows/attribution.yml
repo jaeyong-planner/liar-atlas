@@ -1,0 +1,32 @@
+name: Original developer attribution
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  atlas-attribution:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the developer credit and original MIT notice
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          guard=.github/check_attribution.py
+          if git cat-file -e "$BASE:$guard" 2>/dev/null; then
+            git diff --exit-code "$BASE" HEAD -- "$guard" .github/workflows/attribution.yml
+            git show "$BASE:$guard" | python3 -I -B -
+          else
+            # Initial installation, before the check exists on main.
+            python3 -I -B "$guard"
+          fi

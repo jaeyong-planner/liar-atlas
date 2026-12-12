@@ -6,6 +6,8 @@
 
 **English** | [한국어](README.ko.md)
 
+**Original developer** · [jaeyong-planner](https://github.com/jaeyong-planner)
+
 > **An independent verification harness that demands proof when an AI claims "100% done."**
 
 No matter how carefully you write a ROADMAP, workflow, GOAL, or TASK specification, long contexts, external dependencies, and ambiguous decision points repeatedly cause AI coding agents to **silently skip items or patch over them with temporary code (Mocks/TODOs) while reporting full completion**.
