@@ -99,6 +99,8 @@ liar-atlas lint --plan TASK.md
 | `--plan <path>` | - | `TASK.md` | 검증할 계획서 마크다운 파일 경로 |
 | `--base <ref>` | - | `main` | Git Diff 기준 브랜치/커밋 (예: `main`, `origin/main`, `HEAD~1`) |
 | `--head <ref>` | - | `HEAD` | Git Diff 비교 대상 브랜치/커밋 |
+| `--approved-plan-ref <ref>` | - | 기준 커밋 | 승인된 계획서가 있는 커밋 |
+| `--test-results <path>` | - | 미설정 | 검증 대상 커밋의 CI 테스트 결과 |
 | `--out-json <path>` | - | `gap-report.json` | 구조화된 판정 결과 JSON 저장 경로 |
 | `--out-md <path>` | - | `gap-report.md` | PR 코멘트·Delta Re-prompt용 Markdown 리포트 저장 경로 |
 | `--slm-url <url>` | `LIAR_ATLAS_SLM_URL` | *(미설정)* | Tier 3 SLM/LLM 서버 기본 URL (**`/v1` 제외**, 예: `http://127.0.0.1:11434`) |
@@ -107,6 +109,8 @@ liar-atlas lint --plan TASK.md
 | *(환경변수 전용)* | `LIAR_ATLAS_SLM_API_KEY` | *(미설정)* | OpenAI 호환 서버나 외부 LLM API 호출 시 `Authorization: Bearer` 토큰 |
 
 저장소 루트에서 계획과 구현을 커밋한 뒤 `check`를 실행합니다. 필수 기준 하나라도 실패하면 병합이 차단됩니다. 기존 계획은 기본적으로 base 커밋의 같은 경로에서 읽습니다. 별도 승인본은 `--approved-plan-ref <ref>`로 지정할 수 있습니다. 승인본의 태스크 삭제와 기존 기준 변경은 검토가 필요합니다.
+
+`liar-atlas --help`로 옵션을 확인하세요. 알 수 없는 옵션이나 중복 옵션을 입력하거나 보고서 경로가 서로 또는 입력 파일과 겹치면 쓰기 전에 종료 코드 2를 반환합니다. 심볼은 `src/sum.ts#sum`처럼 파일과 이름을 함께 적습니다. JavaScript와 TypeScript는 구문 트리로, Python과 Go 함수는 텍스트 규칙으로 검사합니다. 그 밖의 언어는 선언 일치 여부를 확인합니다. 파일 전체를 검사하려면 `@artifacts`에 파일을 추가하고, 실제 동작 검증에는 테스트 결과를 함께 제출하세요.
 
 `@tests` 또는 `test_pass`를 사용하면 신뢰하는 CI 테스트 러너가 생성한 결과를 `--test-results <path>`로 전달하세요. Action 입력은 `test-results`입니다. 러너는 해당 파일의 모든 테스트가 실행되고 성공해야 `PASS`를 기록합니다. 실패는 `FAIL`, 일부라도 미실행이면 `SKIPPED`로 기록합니다. 결과가 없으면 Atlas는 `NOT_RUN`으로 차단합니다.
 

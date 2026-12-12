@@ -4,7 +4,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, TestContext } from "node:test";
-import { evaluateSemanticRuleLocally } from "../src/ast-verifier";
+import { evaluateSemanticRuleLocally, scanTsAstFindings, verifyTsAstSymbol } from "../src/ast-verifier";
+import { checkSymbolPresence, scanFileFindings, scanPythonSymbols } from "../src/detector";
+import { lintPlanManifest, parsePlanText } from "../src/parser";
 import { parseTypedJudgmentJson } from "../src/local-slm-judge";
 import { GapReport } from "../src/types";
 
@@ -105,6 +107,74 @@ test("removing an approved task blocks the gate even when retained tasks pass", 
 
 test("an unrecognized explicit criterion is an input error", t => {
   fixture(t, plan + "- **Acceptance Criteria**:\n  - [AC-001-1] **unknown**: verify sum\n").check(2);
+});
+
+test("symbol criteria require both a file and a non-empty symbol", t => {
+  for (const target of ["sum.js#", "sum.py#()", "#sum", "sum.js", "sum.js##sum"]) {
+    const source = title + "- **@symbols**: `" + target + "`\n";
+    assert.ok(lintPlanManifest(parsePlanText("TASK.md", source)).some(w => w.includes("expected file#symbol")));
+  }
+  assert.equal(verifyTsAstSymbol("sum.js", "const x = 1;", "sum.js#"), false);
+  assert.equal(checkSymbolPresence("x = 1", "sum.py#"), false);
+  fixture(t, plan + "- **Acceptance Criteria**:\n  - [AC-001-1] **ast_symbol**: `sum.js#`\n").check(2);
+});
+
+test("scan stubs declared by symbols or explicit criteria without blaming neighbouring code", t => {
+  const markdown = [
+    title + "- **@symbols**: `sum.js#sum`",
+    "### - [x] [T-002] Check implementation",
+    "- **Acceptance Criteria**:",
+    "  - [AC-002-1] **file_exists**: `sum.js`",
+    "### - [x] [T-003] Check a different function",
+    "- **Acceptance Criteria**:",
+    "  - [AC-003-1] **ast_symbol**: `sum.js#add()`",
+    "### - [x] [T-004] Publish examples",
+    "- **Acceptance Criteria**:",
+    "  - [AC-004-1] **file_exists**: `guide.md`",
+    "### - [x] [T-005] Check the second Python function",
+    "- **@symbols**: `sum.py#sum`",
+    "### - [x] [T-006] Check the first Python function",
+    "- **@symbols**: `sum.py#add`",
+  ].join("\n");
+  const f = fixture(t, markdown, {
+    "sum.js": "function add(a, b) { return a + b; } function sum(a, b) { return 0; }\n",
+    "guide.md": "# Example\n\n```js\nfunction example() {}\n```\n",
+    "sum.py": "def add(a, b):\n    return a + b\n\ndef sum(a, b):\n    pass\n",
+  });
+  f.check(1);
+  const report = f.report();
+  assert.deepEqual(report.delta_reprompt.target_task_ids, ["T-001", "T-002", "T-005"]);
+  assert.deepEqual(report.task_verdicts.map(v => v.actual_status),
+    ["STUBBED", "STUBBED", "VERIFIED", "VERIFIED", "STUBBED", "VERIFIED"]);
+  assert.equal(report.task_verdicts[4].findings[0].line, 4);
+});
+
+test("only the declared symbol's own leading comments are inspected", () => {
+  const scope = { names: new Set(["sum"]), options: {} };
+  const unrelated = "function other(x) {return x;} // TODO fix other\nfunction sum(a,b) {return a+b;}";
+  assert.deepEqual(scanTsAstFindings("sum.js", unrelated, scope), []);
+  const own = "const z = 4;\n// TODO fix sum\nconst sum = (a,b) => a+b;";
+  const findings = scanTsAstFindings("sum.js", own, scope);
+  assert.deepEqual(findings.map(f => [f.rule_id, f.line]), [["STUB-TODO-TAG", 2]]);
+});
+
+test("Python inline and multiline declarations retain original line numbers", () => {
+  for (const body of ["def f(x): pass", "async def f(x): ...", "def f(\n    x,\n):\n    pass",
+      "def f(\n    x: str,\n) -> str:\n    raise NotImplementedError()"]) {
+    const code = "def other(x): return x\n\n" + body + "\ndef valid(x): return x\n";
+    const full = scanFileFindings("m.py", code);
+    assert.equal(full.length, 1);
+    assert.equal(full[0].line, body.includes("raise") ? 6 : 3);
+    assert.deepEqual(scanPythonSymbols("m.py", code, new Set(["f"]), {}), full);
+    assert.deepEqual(scanPythonSymbols("m.py", code, new Set(["valid"]), {}), []);
+  }
+  assert.deepEqual(scanFileFindings("m.py", "def f(\n    x,\n):\n    return x\n"), []);
+});
+
+test("an explicit documentation artifact still detects unresolved markers", t => {
+  const f = fixture(t, title + "- **@artifacts**: `guide.md`\n", { "guide.md": "# TODO finish" });
+  f.check(1);
+  assert.equal(f.report().task_verdicts[0].findings[0].rule_id, "STUB-TODO-TAG");
 });
 
 test("a guard in a different function cannot verify the target", () => {

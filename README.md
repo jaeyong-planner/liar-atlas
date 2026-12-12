@@ -99,6 +99,8 @@ Cross-checks the committed plan against files in the same head revision, AST, an
 | `--plan <path>` | - | `TASK.md` | Path to the Markdown plan specification |
 | `--base <ref>` | - | `main` | Base Git ref for diff comparison (e.g., `main`, `origin/main`, `HEAD~1`) |
 | `--head <ref>` | - | `HEAD` | Head Git ref for diff comparison |
+| `--approved-plan-ref <ref>` | - | Base revision | Revision containing the approved plan |
+| `--test-results <path>` | - | Unset | Trusted CI results for the audited revision |
 | `--out-json <path>` | - | `gap-report.json` | Output path for the structured JSON judgment report |
 | `--out-md <path>` | - | `gap-report.md` | Output path for the Markdown report & Delta Re-prompt |
 | `--slm-url <url>` | `LIAR_ATLAS_SLM_URL` | *(unset)* | Base URL for Tier 3 SLM/LLM server (**omit `/v1`**, e.g., `http://127.0.0.1:11434`) |
@@ -107,6 +109,8 @@ Cross-checks the committed plan against files in the same head revision, AST, an
 | *(env only)* | `LIAR_ATLAS_SLM_API_KEY` | *(unset)* | Bearer token sent in `Authorization` header for OpenAI-compatible servers or external LLM APIs |
 
 Run `check` at the repository root after committing the plan and implementation. Every required criterion must pass. The default approved scope is the plan at the same path in the base commit. Use `--approved-plan-ref <ref>` for a separate approved revision. Removed tasks and changed requirements require review.
+
+Run `liar-atlas --help` for the supported options. Unknown or repeated options and conflicting report paths exit with code 2 before writing reports. Give each symbol a file and a name, as in `src/sum.ts#sum`. Symbol checks use the TypeScript syntax tree for JavaScript and TypeScript, and text rules for Python and Go functions. Other languages use declaration matching. Declare a file as an artifact to inspect the whole file and supply test results to verify behavior.
 
 For `@tests` or `test_pass`, supply JSON from a trusted CI test runner using `--test-results <path>` (Action input `test-results`). Record `PASS` only when all tests in the named file ran and passed, `FAIL` on failure, and `SKIPPED` for incomplete execution. Missing results block the gate as `NOT_RUN`.
 

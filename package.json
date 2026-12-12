@@ -1,14 +1,18 @@
 {
   "name": "liar-atlas",
   "version": "0.1.0",
+  "author": "jaeyong-planner",
+  "repository": "github:jaeyong-planner/liar-atlas",
+  "files": ["dist/*.js", "README.ko.md", "TASK.example.md"],
   "description": "Independent verification harness that catches AI fake completions, stubs, and stalled tasks against ROADMAP/GOAL/TASK plans.",
   "main": "dist/cli.js",
   "bin": {
     "liar-atlas": "dist/cli.js"
   },
   "scripts": {
+    "prepack": "npm run build",
     "build": "tsc",
-    "test": "npm run eval:build && node --test dist-eval/eval/gate.test.js && node dist-eval/eval/accuracy.js --strict",
+    "test": "npm run eval:build && node --test dist-eval/eval/gate.test.js dist-eval/eval/cli.test.js && node dist-eval/eval/accuracy.js --strict",
     "check": "node dist/cli.js check",
     "lint": "node dist/cli.js lint",
     "eval:build": "tsc -p tsconfig.eval.json",
